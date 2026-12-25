@@ -35,12 +35,21 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger("frost.voxcpm2")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-MODEL_ID = os.getenv("VOXCPM_MODEL_ID", "ravuthz/VoxCPM2-khmer")
+LOCAL_MODEL_DIR = Path(os.getenv("VOXCPM_LOCAL_MODEL_DIR", "/workspace/models/VoxCPM2-khmer"))
+MODEL_ID = (
+    str(LOCAL_MODEL_DIR)
+    if (LOCAL_MODEL_DIR / "model.safetensors").is_file()
+    else os.getenv("VOXCPM_MODEL_ID", "ravuthz/VoxCPM2-khmer")
+)
+OPTIMIZE_MODEL = os.getenv("VOXCPM_OPTIMIZE", "false").strip().lower() == "true"
 VOICES_DIR = Path(os.getenv("VOXCPM_VOICES_DIR", str(SCRIPT_DIR / "voices")))
 DEFAULT_VOICE_PRESET = os.getenv("VOXCPM_DEFAULT_VOICE_PRESET", "frost")
 DEFAULT_RCB_LORA_DIR = SCRIPT_DIR / "lora" / "rcb"
-RCB_LORA_PATH = os.getenv("VOXCPM_RCB_LORA_PATH") or os.getenv("VOXCPM_LORA_PATH") or (
-    str(DEFAULT_RCB_LORA_DIR) if DEFAULT_RCB_LORA_DIR.exists() else None
+_RAW_LORA_PATH = os.getenv("VOXCPM_RCB_LORA_PATH") or os.getenv("VOXCPM_LORA_PATH") or str(DEFAULT_RCB_LORA_DIR)
+RCB_LORA_PATH = (
+    _RAW_LORA_PATH
+    if _RAW_LORA_PATH and (Path(_RAW_LORA_PATH) / "lora_config.json").is_file()
+    else None
 )
 DEFAULT_REF_AUDIO = os.getenv("VOXCPM_DEFAULT_REF_AUDIO") or None
 DEFAULT_REF_TEXT_FILE = os.getenv("VOXCPM_DEFAULT_REF_TEXT_FILE") or None
@@ -96,14 +105,21 @@ def _set_lora_enabled(model: VoxCPM, enabled: bool) -> bool:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    kwargs: dict[str, object] = {"load_denoiser": False}
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    kwargs: dict[str, object] = {
+        "load_denoiser": False,
+        "optimize": OPTIMIZE_MODEL,
+    }
     has_rcb_lora = False
-    if RCB_LORA_PATH and Path(RCB_LORA_PATH).exists():
+    if RCB_LORA_PATH and (Path(RCB_LORA_PATH) / "lora_config.json").is_file():
         kwargs["lora_weights_path"] = RCB_LORA_PATH
         has_rcb_lora = True
-        logger.info("Loading VoxCPM2 model %s with RCB LoRA at %s", MODEL_ID, RCB_LORA_PATH)
+        logger.info("Loading VoxCPM2 model %s with RCB LoRA at %s (optimize=%s)", MODEL_ID, RCB_LORA_PATH, OPTIMIZE_MODEL)
     else:
-        logger.info("Loading base VoxCPM2 model: %s (no RCB LoRA directory found)", MODEL_ID)
+        logger.info("Loading base VoxCPM2 model: %s (optimize=%s, no RCB LoRA)", MODEL_ID, OPTIMIZE_MODEL)
 
     model = VoxCPM.from_pretrained(MODEL_ID, **kwargs)
     if has_rcb_lora:
@@ -216,6 +232,10 @@ async def _run_synthesis(payload: SynthesizeRequest) -> tuple[bytes, int, int, s
         elif ref_wav_path:
             generate_kwargs["reference_wav_path"] = ref_wav_path
 
+        def _infer_sync():
+            with torch.inference_mode():
+                return model.generate(**generate_kwargs)
+
         # Atomic lock guarantees LoRA state never races between actor='rcb' and actor='frost'.
         async with _gen_lock:
             if has_rcb_lora:
@@ -227,7 +247,7 @@ async def _run_synthesis(payload: SynthesizeRequest) -> tuple[bytes, int, int, s
                 use_ultimate_cloning,
                 len(payload.text),
             )
-            wav = await asyncio.to_thread(model.generate, **generate_kwargs)
+            wav = await asyncio.to_thread(_infer_sync)
 
         sample_rate = int(state.get("sample_rate", 48000))
         duration_ms = int((len(wav) / sample_rate) * 1000)

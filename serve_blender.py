@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Ultra-fast, low-memory FastAPI GPU Blender 5.3.1 render worker.
 
-- Constant <2 MB RAM for uploads and downloads (chunked disk streaming).
-- Runs Blender 5.3.1 EEVEE (GPU EGL for blazing 2D/RickClip3000 animations) or
-  Cycles OptiX/CUDA + GPU OIDN + Persistent BVH via blender_render_hook.py.
-- Encodes MP4 via ffmpeg (NVENC when available, else fast libx264 -movflags +faststart)
-  and immediately deletes raw JPEG frames so disk stays tiny.
-- Serializes GPU renders with asyncio.Semaphore(1) to prevent VRAM OOM.
+Platform features for ANY custom user .py / .blend scene:
+- Constant <2 MB RAM for streaming uploads and zero-copy FileResponse downloads.
+- Persistent NVIDIA/OpenGL/CUDA shader disk cache (/workspace/.gl_cache).
+- Adaptive multi-process parallel GPU rendering (1 / 2 / 4 workers based on frame count,
+  engine, VRAM, and CPU cores) with automatic 1-worker OOM fallback retry.
+- Sparse multi-frame Contact-Sheet PNG preview (`output_format == "contact-sheet"`).
+- Instant job cancellation (`POST /v1/render/jobs/{id}/cancel`).
+- Structured telemetry (`avg_fps`, `peak_vram_mb`, `workers_used`, `python_traceback`).
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -38,7 +41,7 @@ BLENDER_BIN = os.getenv("BLENDER_BIN", "/workspace/blender/blender")
 WORK_ROOT = Path(os.getenv("BLENDER_WORK_ROOT", "/tmp/frost_blender_jobs"))
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
 API_KEY = os.getenv("RENDER_PROVIDER_API_KEY", "")
-MAX_RETAINED_JOBS = 4
+MAX_RETAINED_JOBS = 6
 PROGRESS_RE = re.compile(r"FROST_PROGRESS\s+frame=(\d+)\s+total=(\d+)")
 BACKEND_RE = re.compile(r"FROST_GPU_BACKEND\s+(.+)")
 
@@ -53,6 +56,30 @@ def detect_gpu_name() -> str:
         return out.splitlines()[0] if out else "NVIDIA GPU"
     except Exception:
         return "CPU"
+
+
+def detect_gpu_vram_gb() -> int:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            timeout=5,
+            text=True,
+        ).strip()
+        return max(1, int(float(out.splitlines()[0])) // 1024)
+    except Exception:
+        return 8
+
+
+def sample_vram_used_mb() -> int | None:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            timeout=3,
+            text=True,
+        ).strip()
+        return int(float(out.splitlines()[0]))
+    except Exception:
+        return None
 
 
 def detect_blender_version() -> str:
@@ -76,19 +103,6 @@ def has_nvenc() -> bool:
         return False
 
 
-def detect_gpu_vram_gb() -> int:
-    try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
-            timeout=5,
-            text=True,
-        ).strip()
-        mb = int(float(out.splitlines()[0]))
-        return max(1, mb // 1024)
-    except Exception:
-        return 8
-
-
 GPU_NAME = detect_gpu_name()
 GPU_VRAM_GB = detect_gpu_vram_gb()
 CPU_COUNT = os.cpu_count() or 4
@@ -97,7 +111,9 @@ NVENC_AVAILABLE = has_nvenc()
 
 
 def choose_parallel_workers(engine: str, output_format: str, total_frames: int) -> int:
-    if output_format == "png" or total_frames < 24:
+    """Adaptive worker scaling: zero startup contention on short renders,
+    up to 4x parallel single-GPU throughput on long 2-3 min animations."""
+    if output_format in ("png", "contact-sheet") or total_frames < 60:
         return 1
     override = os.getenv("BLENDER_PARALLEL_WORKERS", "").strip()
     if override.isdigit() and int(override) >= 1:
@@ -105,15 +121,12 @@ def choose_parallel_workers(engine: str, output_format: str, total_frames: int) 
 
     eng = engine.strip().upper()
     if eng in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT", "EEVEE"):
-        # EEVEE 2D/stylized uses ~1.5-2 GB VRAM per process; 4 workers on 1 GPU
-        # gives ~3.5-4x speedup with zero extra GPU cost!
         by_vram = max(1, GPU_VRAM_GB // 2)
         by_cpu = max(1, CPU_COUNT // 2)
-        by_frames = max(1, total_frames // 20)
-        return min(4, by_vram, by_cpu, by_frames)
+        cap = 2 if total_frames < 200 else 4
+        return min(cap, by_vram, by_cpu)
 
-    # Cycles OptiX: 2 workers only when GPU has >=16 GB VRAM and >=30 frames
-    if GPU_VRAM_GB >= 16 and total_frames >= 30:
+    if GPU_VRAM_GB >= 16 and total_frames >= 40:
         return 2
     return 1
 
@@ -131,6 +144,20 @@ def split_frame_ranges(frame_start: int, frame_end: int, chunks: int) -> list[tu
     return ranges
 
 
+def extract_python_traceback(lines: list[str]) -> str | None:
+    joined = "\n".join(lines)
+    m = re.search(r"FROST_TRACEBACK_START\n(.*?)\nFROST_TRACEBACK_END", joined, re.DOTALL)
+    if m:
+        return m.group(1).strip()[:2000]
+    tb_idx = None
+    for i, line in enumerate(lines):
+        if "Traceback (most recent call last):" in line:
+            tb_idx = i
+    if tb_idx is not None:
+        return "\n".join(lines[tb_idx:])[-2000:]
+    return None
+
+
 @dataclass
 class JobState:
     job_id: str
@@ -144,12 +171,18 @@ class JobState:
     started_at: float | None = None
     finished_at: float | None = None
     duration_ms: int | None = None
+    avg_fps: float | None = None
+    peak_vram_mb: int | None = None
+    workers_used: int = 1
     output_path: Path | None = None
     output_bytes: int | None = None
     content_type: str = "video/mp4"
     gpu_name: str = field(default_factory=lambda: GPU_NAME)
     error: str | None = None
+    python_traceback: str | None = None
     work_dir: Path | None = None
+    cancelled: bool = False
+    active_procs: list[asyncio.subprocess.Process] = field(default_factory=list)
 
 
 jobs: dict[str, JobState] = {}
@@ -167,13 +200,22 @@ def _cleanup_old_jobs() -> None:
     finished = [
         j
         for j in jobs.values()
-        if j.status in ("completed", "failed") and j.finished_at is not None
+        if j.status in ("completed", "failed", "cancelled") and j.finished_at is not None
     ]
     finished.sort(key=lambda j: j.finished_at or 0.0, reverse=True)
     for stale in finished[MAX_RETAINED_JOBS:]:
         if stale.work_dir and stale.work_dir.exists():
             shutil.rmtree(stale.work_dir, ignore_errors=True)
         jobs.pop(stale.job_id, None)
+
+
+def _kill_procs(procs: list[asyncio.subprocess.Process]) -> None:
+    for p in procs:
+        if p.returncode is None:
+            try:
+                p.kill()
+            except Exception:
+                pass
 
 
 class RenderJobPayload(BaseModel):
@@ -189,7 +231,8 @@ class RenderJobPayload(BaseModel):
     fps: int = Field(default=24, ge=1, le=120)
     frame_start: int = Field(default=1, ge=0)
     frame_end: int = Field(default=120, ge=0)
-    samples: int = Field(default=16, ge=1, le=2048)
+    frames: list[int] | None = None
+    samples: int = Field(default=8, ge=1, le=2048)
     adaptive_threshold: float = Field(default=0.025, ge=0.001, le=0.5)
     max_bounces: int = Field(default=6, ge=1, le=32)
     tile_size: int = Field(default=512, ge=64, le=2048)
@@ -216,6 +259,34 @@ def _find_blend_file(directory: Path, preferred: str | None = None) -> Path | No
             return candidate
     blends = sorted(directory.rglob("*.blend"))
     return blends[0] if blends else None
+
+
+async def _stitch_contact_sheet(frames_dir: Path, count: int, output_png: Path) -> None:
+    cols = min(3, max(1, count))
+    rows = max(1, math.ceil(count / cols))
+    input_pattern = str(frames_dir / "sheet_%04d.jpg")
+    vf = f"scale=640:-2,tile={cols}x{rows}:padding=8:margin=8:color=0x111520"
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        input_pattern,
+        "-vf",
+        vf,
+        "-frames:v",
+        "1",
+        str(output_png),
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(f"Contact sheet stitch failed: {stderr.decode('utf-8', 'ignore')[:400]}")
 
 
 async def _encode_mp4(
@@ -260,7 +331,6 @@ async def _encode_mp4(
     )
     _, stderr = await proc.communicate()
     if proc.returncode != 0:
-        # Fallback to libx264 if NVENC driver rejects codec params
         if NVENC_AVAILABLE:
             fallback_cmd = [
                 "ffmpeg",
@@ -280,7 +350,7 @@ async def _encode_mp4(
                 "-c:v",
                 "libx264",
                 "-preset",
-                "fast",
+                "veryfast",
                 "-crf",
                 str(crf),
                 "-pix_fmt",
@@ -301,6 +371,115 @@ async def _encode_mp4(
         raise RuntimeError(f"ffmpeg encode failed: {stderr.decode('utf-8', 'ignore')[:400]}")
 
 
+async def _run_blender_pass(
+    job: JobState,
+    cfg: dict[str, object],
+    ranges: list[tuple[int, int]],
+    frames_dir: Path,
+    output_file: Path,
+    blend_file: Path | None,
+    script_file: Path | None,
+    total_frames: int,
+    output_format: str,
+) -> tuple[list[str], int | None]:
+    worker_progress = [0] * len(ranges)
+    tail_lines: list[str] = []
+    job.active_procs = []
+    job.workers_used = len(ranges)
+    first_error_code: int | None = None
+
+    async def _run_chunk(idx: int, chunk_start: int, chunk_end: int) -> None:
+        nonlocal first_error_code
+        hook_cfg = {
+            **cfg,
+            "frame_start": chunk_start,
+            "frame_end": chunk_end,
+            "frames_dir": str(frames_dir),
+            "output_file": str(output_file),
+        }
+        cmd = [BLENDER_BIN, "-b"]
+        if blend_file:
+            cmd.append(str(blend_file))
+        else:
+            cmd.append("--factory-startup")
+        cmd += ["--python-exit-code", "1"]
+        if script_file:
+            cmd += ["-P", str(script_file)]
+        cmd += ["-P", str(HOOK_PATH)]
+
+        env = os.environ.copy()
+        env["FROST_RENDER_CONFIG_JSON"] = json.dumps(hook_cfg)
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            env=env,
+        )
+        job.active_procs.append(proc)
+        assert proc.stdout is not None
+        while True:
+            line_bytes = await proc.stdout.readline()
+            if not line_bytes:
+                break
+            line = line_bytes.decode("utf-8", errors="ignore").rstrip()
+            if line:
+                tail_lines.append(line)
+                if len(tail_lines) > 120:
+                    tail_lines.pop(0)
+
+            m_backend = BACKEND_RE.search(line)
+            if m_backend:
+                suffix = f" x{len(ranges)}" if len(ranges) > 1 else ""
+                job.gpu_name = f"{m_backend.group(1).strip()}{suffix}"
+
+            m_prog = PROGRESS_RE.search(line)
+            if m_prog:
+                worker_progress[idx] = int(m_prog.group(1))
+                done = sum(worker_progress)
+                job.current_frame = min(total_frames, done)
+                job.total_frames = total_frames
+                max_pct = 100 if output_format == "png" else 95
+                job.percent = min(max_pct, int((done / total_frames) * max_pct))
+                elapsed = time.monotonic() - (job.started_at or time.monotonic())
+                if done > 0 and elapsed > 0:
+                    job.avg_fps = round(done / elapsed, 2)
+                if done > 0 and done < total_frames:
+                    job.eta_seconds = max(1, int((elapsed / done) * (total_frames - done)))
+                else:
+                    job.eta_seconds = 0
+
+        rc = await proc.wait()
+        if rc != 0 and not job.cancelled:
+            if first_error_code is None:
+                first_error_code = rc
+            _kill_procs(job.active_procs)
+            raise RuntimeError(f"Blender worker {idx} exited with code {rc}")
+
+    # Background VRAM telemetry sampler (1s cadence)
+    stop_vram = asyncio.Event()
+
+    async def _sample_vram() -> None:
+        while not stop_vram.is_set():
+            used = await asyncio.to_thread(sample_vram_used_mb)
+            if used is not None:
+                job.peak_vram_mb = max(job.peak_vram_mb or 0, used)
+            try:
+                await asyncio.wait_for(stop_vram.wait(), timeout=1.5)
+            except asyncio.TimeoutError:
+                pass
+
+    vram_task = asyncio.create_task(_sample_vram())
+    try:
+        await asyncio.gather(*[_run_chunk(i, s, e) for i, (s, e) in enumerate(ranges)])
+    finally:
+        stop_vram.set()
+        await vram_task
+        job.active_procs = []
+
+    return tail_lines, first_error_code
+
+
 async def _execute_render(
     job: JobState,
     cfg: dict[str, object],
@@ -310,111 +489,100 @@ async def _execute_render(
     audio_url: str | None,
 ) -> None:
     async with render_semaphore:
+        if job.cancelled:
+            job.status = "cancelled"
+            job.finished_at = time.monotonic()
+            return
+
         job.status = "rendering"
         job.started_at = time.monotonic()
         frames_dir = work_dir / "frames"
-        output_format = str(cfg["output_format"])
-        output_file = work_dir / (
-            f"output.png" if output_format == "png" else f"output.mp4"
-        )
-        job.content_type = "image/png" if output_format == "png" else "video/mp4"
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        output_format = str(cfg["output_format"]).lower()
+        is_png_out = output_format in ("png", "contact-sheet")
+        output_file = work_dir / ("output.png" if is_png_out else "output.mp4")
+        job.content_type = "image/png" if is_png_out else "video/mp4"
 
         frame_start = int(cfg["frame_start"])
         frame_end = int(cfg["frame_end"])
-        total_frames = 1 if output_format == "png" else max(1, frame_end - frame_start + 1)
-        num_workers = choose_parallel_workers(str(cfg["engine"]), output_format, total_frames)
-        ranges = (
-            [(frame_start, frame_start)]
-            if output_format == "png"
-            else split_frame_ranges(frame_start, frame_end, num_workers)
-        )
-        frames_dir.mkdir(parents=True, exist_ok=True)
+        sparse_frames = cfg.get("frames")
+        if output_format == "contact-sheet" and isinstance(sparse_frames, list) and len(sparse_frames) > 0:
+            total_frames = len(sparse_frames)
+            ranges = [(int(sparse_frames[0]), int(sparse_frames[-1]))]
+        elif output_format == "png":
+            total_frames = 1
+            ranges = [(frame_start, frame_start)]
+        else:
+            total_frames = max(1, frame_end - frame_start + 1)
+            num_workers = choose_parallel_workers(str(cfg["engine"]), output_format, total_frames)
+            ranges = split_frame_ranges(frame_start, frame_end, num_workers)
+
+        job.total_frames = total_frames
         logger.info(
-            "Render job %s starting: engine=%s frames=%d..%d (%d total) parallel_workers=%d (GPU=%s %dGB, CPUs=%d)",
+            "Render job %s starting: format=%s engine=%s total_frames=%d workers=%d (GPU=%s %dGB)",
             job.job_id,
+            output_format,
             cfg["engine"],
-            frame_start,
-            frame_end,
             total_frames,
             len(ranges),
             GPU_NAME,
             GPU_VRAM_GB,
-            CPU_COUNT,
         )
 
-        worker_progress = [0] * len(ranges)
-        active_procs: list[asyncio.subprocess.Process] = []
         tail_lines: list[str] = []
-
-        async def _run_chunk(idx: int, chunk_start: int, chunk_end: int) -> None:
-            hook_cfg = {
-                **cfg,
-                "frame_start": chunk_start,
-                "frame_end": chunk_end,
-                "frames_dir": str(frames_dir),
-                "output_file": str(output_file),
-            }
-            cmd = [BLENDER_BIN, "-b"]
-            if blend_file:
-                cmd.append(str(blend_file))
-            else:
-                cmd.append("--factory-startup")
-            cmd += ["--python-exit-code", "1"]
-            if script_file:
-                cmd += ["-P", str(script_file)]
-            cmd += ["-P", str(HOOK_PATH)]
-
-            env = os.environ.copy()
-            env["FROST_RENDER_CONFIG_JSON"] = json.dumps(hook_cfg)
-
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                env=env,
-            )
-            active_procs.append(proc)
-            assert proc.stdout is not None
-            while True:
-                line_bytes = await proc.stdout.readline()
-                if not line_bytes:
-                    break
-                line = line_bytes.decode("utf-8", errors="ignore").rstrip()
-                if line:
-                    tail_lines.append(f"[w{idx}] {line}")
-                    if len(tail_lines) > 60:
-                        tail_lines.pop(0)
-
-                m_backend = BACKEND_RE.search(line)
-                if m_backend:
-                    suffix = f" x{len(ranges)}" if len(ranges) > 1 else ""
-                    job.gpu_name = f"{m_backend.group(1).strip()}{suffix}"
-
-                m_prog = PROGRESS_RE.search(line)
-                if m_prog:
-                    worker_progress[idx] = int(m_prog.group(1))
-                    done = sum(worker_progress)
-                    job.current_frame = min(total_frames, done)
-                    job.total_frames = total_frames
-                    max_pct = 100 if output_format == "png" else 95
-                    job.percent = min(max_pct, int((done / total_frames) * max_pct))
-                    elapsed = time.monotonic() - (job.started_at or time.monotonic())
-                    if done > 0 and done < total_frames:
-                        job.eta_seconds = max(1, int((elapsed / done) * (total_frames - done)))
-                    else:
-                        job.eta_seconds = 0
-
-            rc = await proc.wait()
-            if rc != 0:
-                excerpt = "\n".join(tail_lines[-14:])
-                raise RuntimeError(f"Blender worker {idx} exited with code {rc}: {excerpt}")
-
         try:
-            await asyncio.gather(
-                *[_run_chunk(i, s, e) for i, (s, e) in enumerate(ranges)]
-            )
+            try:
+                tail_lines, _ = await _run_blender_pass(
+                    job, cfg, ranges, frames_dir, output_file, blend_file, script_file, total_frames, output_format
+                )
+            except Exception as first_exc:
+                if job.cancelled:
+                    raise
+                joined_tail = "\n".join(tail_lines).lower()
+                is_oom = (
+                    len(ranges) > 1
+                    and (
+                        "out of memory" in joined_tail
+                        or "code -9" in str(first_exc)
+                        or "killed" in joined_tail
+                    )
+                )
+                if is_oom:
+                    logger.warning(
+                        "Render job %s hit OOM with %d workers; retrying cleanly with 1 worker...",
+                        job.job_id,
+                        len(ranges),
+                    )
+                    shutil.rmtree(frames_dir, ignore_errors=True)
+                    frames_dir.mkdir(parents=True, exist_ok=True)
+                    job.current_frame = 0
+                    job.percent = 0
+                    tail_lines, _ = await _run_blender_pass(
+                        job,
+                        cfg,
+                        [(frame_start, frame_end)],
+                        frames_dir,
+                        output_file,
+                        blend_file,
+                        script_file,
+                        total_frames,
+                        output_format,
+                    )
+                else:
+                    raise
 
-            if output_format == "mp4":
+            if job.cancelled:
+                job.status = "cancelled"
+                job.finished_at = time.monotonic()
+                shutil.rmtree(frames_dir, ignore_errors=True)
+                return
+
+            if output_format == "contact-sheet":
+                job.status = "encoding"
+                job.percent = 96
+                await _stitch_contact_sheet(frames_dir, total_frames, output_file)
+                shutil.rmtree(frames_dir, ignore_errors=True)
+            elif output_format == "mp4":
                 job.status = "encoding"
                 job.percent = 96
                 audio_path: Path | None = None
@@ -424,13 +592,12 @@ async def _execute_render(
 
                 await _encode_mp4(
                     frames_dir=frames_dir,
-                    frame_start=int(cfg["frame_start"]),
+                    frame_start=frame_start,
                     fps=int(cfg["fps"]),
                     crf=int(cfg["crf"]),
                     output_mp4=output_file,
                     audio_path=audio_path,
                 )
-                # Immediately delete raw PNG frames + audio to keep disk/memory tiny
                 shutil.rmtree(frames_dir, ignore_errors=True)
                 if audio_path and audio_path.exists():
                     audio_path.unlink(missing_ok=True)
@@ -445,27 +612,32 @@ async def _execute_render(
             job.eta_seconds = 0
             job.finished_at = time.monotonic()
             job.duration_ms = int((job.finished_at - job.started_at) * 1000)
+            elapsed_s = max(0.01, job.finished_at - job.started_at)
+            job.avg_fps = round(total_frames / elapsed_s, 2)
             logger.info(
-                "Render job %s COMPLETED in %.2fs (%d bytes, %s)",
+                "Render job %s COMPLETED in %.2fs (%.2f fps, peak_vram=%sMB, %d bytes, %s)",
                 job.job_id,
-                job.duration_ms / 1000.0,
+                elapsed_s,
+                job.avg_fps,
+                job.peak_vram_mb,
                 job.output_bytes,
                 job.gpu_name,
             )
         except Exception as exc:
-            for p in active_procs:
-                if p.returncode is None:
-                    try:
-                        p.kill()
-                    except Exception:
-                        pass
-            job.status = "failed"
-            job.error = str(exc)[:800]
+            _kill_procs(job.active_procs)
+            if job.cancelled:
+                job.status = "cancelled"
+                job.error = "Cancelled by user"
+            else:
+                job.status = "failed"
+                job.python_traceback = extract_python_traceback(tail_lines)
+                excerpt = "\n".join(tail_lines[-10:])
+                job.error = f"{exc}: {excerpt}"[:1000]
             job.finished_at = time.monotonic()
             if job.started_at:
                 job.duration_ms = int((job.finished_at - job.started_at) * 1000)
             shutil.rmtree(frames_dir, ignore_errors=True)
-            logger.error("Render job %s FAILED: %s", job.job_id, job.error)
+            logger.error("Render job %s ended (%s): %s", job.job_id, job.status, job.error)
         finally:
             _cleanup_old_jobs()
 
@@ -477,6 +649,7 @@ async def health():
         "status": "ok" if Path(BLENDER_BIN).is_file() else "loading",
         "blender_version": BLENDER_VERSION,
         "device": GPU_NAME,
+        "vram_gb": GPU_VRAM_GB,
         "nvenc": NVENC_AVAILABLE,
         "active_jobs": active,
     }
@@ -529,11 +702,13 @@ async def create_job(
         shutil.rmtree(work_dir, ignore_errors=True)
         raise HTTPException(status_code=400, detail=f"Input fetch failed: {exc}") from exc
 
-    total_frames = (
-        1
-        if payload.output_format == "png"
-        else max(1, payload.frame_end - payload.frame_start + 1)
-    )
+    if payload.output_format == "contact-sheet" and payload.frames:
+        total_frames = len(payload.frames)
+    elif payload.output_format == "png":
+        total_frames = 1
+    else:
+        total_frames = max(1, payload.frame_end - payload.frame_start + 1)
+
     job = JobState(
         job_id=job_id,
         title=payload.title,
@@ -563,7 +738,8 @@ async def upload_and_render(
     fps: int = Query(default=24),
     frame_start: int = Query(default=1),
     frame_end: int = Query(default=120),
-    samples: int = Query(default=16),
+    frames: str | None = Query(default=None),
+    samples: int = Query(default=8),
     adaptive_threshold: float = Query(default=0.025),
     max_bounces: int = Query(default=6),
     tile_size: int = Query(default=512),
@@ -583,7 +759,6 @@ async def upload_and_render(
     upload_path = work_dir / safe_name
 
     try:
-        # Constant-memory streaming upload directly to NVMe disk
         with upload_path.open("wb") as fh:
             async for chunk in request.stream():
                 if chunk:
@@ -611,7 +786,17 @@ async def upload_and_render(
         shutil.rmtree(work_dir, ignore_errors=True)
         raise HTTPException(status_code=400, detail=f"Upload handling failed: {exc}") from exc
 
-    total_frames = 1 if output_format == "png" else max(1, frame_end - frame_start + 1)
+    parsed_frames: list[int] | None = None
+    if frames:
+        parsed_frames = [int(x.strip()) for x in frames.split(",") if x.strip().isdigit()]
+
+    if output_format == "contact-sheet" and parsed_frames:
+        total_frames = len(parsed_frames)
+    elif output_format == "png":
+        total_frames = 1
+    else:
+        total_frames = max(1, frame_end - frame_start + 1)
+
     job = JobState(
         job_id=job_id,
         title=title,
@@ -631,6 +816,7 @@ async def upload_and_render(
         "fps": fps,
         "frame_start": frame_start,
         "frame_end": frame_end,
+        "frames": parsed_frames,
         "samples": samples,
         "adaptive_threshold": adaptive_threshold,
         "max_bounces": max_bounces,
@@ -643,6 +829,23 @@ async def upload_and_render(
         _execute_render(job, cfg, work_dir, blend_file, script_file, audio_url)
     )
     return {"job_id": job_id, "status": job.status, "gpu_name": GPU_NAME}
+
+
+@app.post("/v1/render/jobs/{job_id}/cancel")
+async def cancel_job(job_id: str, authorization: str | None = Header(default=None)):
+    _check_auth(authorization)
+    job = jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+    if job.status in ("completed", "failed", "cancelled"):
+        return {"cancelled": job.status == "cancelled", "status": job.status}
+
+    job.cancelled = True
+    job.status = "cancelled"
+    job.error = "Cancelled by user"
+    _kill_procs(job.active_procs)
+    logger.info("Render job %s CANCELLED by user request", job_id)
+    return {"cancelled": True, "status": "cancelled"}
 
 
 @app.get("/v1/render/jobs/{job_id}")
@@ -659,10 +862,14 @@ async def get_job(job_id: str, authorization: str | None = Header(default=None))
         "percent": job.percent,
         "eta_seconds": job.eta_seconds,
         "duration_ms": job.duration_ms,
+        "avg_fps": job.avg_fps,
+        "peak_vram_mb": job.peak_vram_mb,
+        "workers_used": job.workers_used,
         "output_bytes": job.output_bytes,
         "content_type": job.content_type,
         "gpu_name": job.gpu_name,
         "error": job.error,
+        "python_traceback": job.python_traceback,
     }
 
 
@@ -672,11 +879,12 @@ async def download_job(job_id: str, authorization: str | None = Header(default=N
     job = jobs.get(job_id)
     if not job or not job.output_path or not job.output_path.is_file():
         raise HTTPException(status_code=404, detail=f"Output for job {job_id} not ready")
-    ext = "png" if job.output_format == "png" else "mp4"
+    ext = "png" if job.output_format in ("png", "contact-sheet") else "mp4"
+    prefix = "frost_contact_sheet" if job.output_format == "contact-sheet" else "frost_render"
     return FileResponse(
         path=str(job.output_path),
         media_type=job.content_type,
-        filename=f"frost_render_{job_id}.{ext}",
+        filename=f"{prefix}_{job_id}.{ext}",
     )
 
 

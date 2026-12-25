@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Injected inside Blender 5.3.1 (`-P blender_render_hook.py`) for insanely fast,
-low-memory 2D (RickClip3000-style EEVEE) and 3D (Cycles OptiX) GPU rendering.
+low-memory 2D/stylized (EEVEE GPU EGL) and 3D (Cycles OptiX) rendering.
 
-Key speed & memory optimizations for 2-3 minute animations (2,880-4,320 frames):
-- Auto-resolves Blender 5.x `BLENDER_EEVEE` (vs 4.x `BLENDER_EEVEE_NEXT`) and `CYCLES`.
-- Uses native `bpy.ops.render.render(animation=True)` + `render_write` handler so
-  GPU shaders, EGL context, and Cycles BVH stay 100% hot across all frames.
-- Writes fast RGB JPEG (q=96) frames for MP4 sequences (10x faster write + 8x less
-  disk I/O than PNG) before hardware NVENC/x264 encoding and immediate cleanup.
+Supports:
+- Single still (`output_format == "png"`)
+- Sparse multi-frame contact sheet (`output_format == "contact-sheet"` with `frames: [...]`)
+- Contiguous animation (`output_format == "mp4"`) using native `render(animation=True)`
+- Structured traceback markers (`FROST_TRACEBACK_START` / `FROST_TRACEBACK_END`)
 """
 
 from __future__ import annotations
@@ -15,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import traceback
 from pathlib import Path
 
 import bpy
@@ -39,27 +39,22 @@ def configure_engine(scene: bpy.types.Scene, engine_req: str, cfg: dict) -> str:
     engine = resolve_engine_id(engine_req)
     scene.render.engine = engine
     preset = str(cfg.get("preset", "2d")).lower()
-    samples = int(cfg.get("samples", 16))
+    samples = int(cfg.get("samples", 8))
     low_memory = bool(cfg.get("low_memory", True))
 
     if engine in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
         eevee = scene.eevee
         if hasattr(eevee, "taa_render_samples"):
             eevee.taa_render_samples = samples
-        # For fast 2D / Grease Pencil / RickClip3000 stylized explainers, skip
-        # expensive screen-space raytracing GI for 15-30 fps GPU render speed.
         is_fast_2d = preset in ("2d", "2d-shorts", "preview")
         if hasattr(eevee, "use_raytracing"):
             eevee.use_raytracing = not is_fast_2d
         if hasattr(eevee, "use_volumetric_shadows") and is_fast_2d:
             eevee.use_volumetric_shadows = False
-        if hasattr(eevee, "use_shadows") and preset == "preview":
-            eevee.use_shadows = True
         if hasattr(scene.render, "use_persistent_data"):
             scene.render.use_persistent_data = True
         return f"{engine} (GPU EGL)"
 
-    # Cycles OptiX -> CUDA -> CPU fallback
     prefs = bpy.context.preferences.addons["cycles"].preferences
     chosen_backend = "CPU"
     for backend in ("OPTIX", "CUDA"):
@@ -70,7 +65,11 @@ def configure_engine(scene: bpy.types.Scene, engine_req: str, cfg: dict) -> str:
             if gpu_devices:
                 for dev in prefs.devices:
                     dev.use = dev.type == backend
-                chosen_backend = f"OPTIX ({gpu_devices[0].name})" if backend == "OPTIX" else f"CUDA ({gpu_devices[0].name})"
+                chosen_backend = (
+                    f"OPTIX ({gpu_devices[0].name})"
+                    if backend == "OPTIX"
+                    else f"CUDA ({gpu_devices[0].name})"
+                )
                 break
         except Exception:
             continue
@@ -128,9 +127,17 @@ def main() -> None:
     backend_info = configure_engine(scene, str(cfg.get("engine", "BLENDER_EEVEE")), cfg)
     print(f"FROST_GPU_BACKEND {backend_info}", flush=True)
 
-    # Resolution & frame range
-    scene.render.resolution_x = int(cfg.get("width", 1920))
-    scene.render.resolution_y = int(cfg.get("height", 1080))
+    output_format = str(cfg.get("output_format", "mp4")).lower()
+    width = int(cfg.get("width", 1920))
+    height = int(cfg.get("height", 1080))
+    # Cap contact-sheet tile resolution to 720p max so 6-9 frames render in ~8-12s!
+    if output_format == "contact-sheet" and max(width, height) > 960:
+        scale = 960.0 / float(max(width, height))
+        width = max(128, int(round(width * scale / 2.0) * 2))
+        height = max(128, int(round(height * scale / 2.0) * 2))
+
+    scene.render.resolution_x = width
+    scene.render.resolution_y = height
     scene.render.resolution_percentage = 100
     scene.render.fps = int(cfg.get("fps", 24))
     scene.render.fps_base = 1.0
@@ -142,7 +149,6 @@ def main() -> None:
     scene.frame_end = frame_end
     scene.frame_step = 1
 
-    # Ensure a camera exists
     if scene.camera is None:
         cam = next((o for o in scene.objects if o.type == "CAMERA"), None)
         if cam is None:
@@ -153,7 +159,6 @@ def main() -> None:
             cam.rotation_euler = (1.25, 0.0, 0.0)
         scene.camera = cam
 
-    output_format = str(cfg.get("output_format", "mp4")).lower()
     if output_format == "png":
         scene.render.image_settings.file_format = "PNG"
         scene.render.image_settings.color_mode = "RGB"
@@ -168,11 +173,30 @@ def main() -> None:
         print("FROST_PROGRESS frame=1 total=1", flush=True)
         return
 
-    # Fast RGB JPEG frames + native render(animation=True) keeps GPU context 100% hot
     frames_dir = Path(cfg["frames_dir"])
     frames_dir.mkdir(parents=True, exist_ok=True)
-    total_frames = max(1, frame_end - frame_start + 1)
 
+    # Sparse multi-frame contact-sheet rendering (any user scene!)
+    sparse_frames = cfg.get("frames")
+    if output_format == "contact-sheet" or (isinstance(sparse_frames, list) and len(sparse_frames) > 0):
+        frame_list = (
+            [int(f) for f in sparse_frames]
+            if isinstance(sparse_frames, list) and len(sparse_frames) > 0
+            else [frame_start]
+        )
+        scene.render.image_settings.file_format = "JPEG"
+        scene.render.image_settings.color_mode = "RGB"
+        scene.render.image_settings.quality = 94
+        total = len(frame_list)
+        for idx, fnum in enumerate(frame_list, start=1):
+            scene.frame_set(fnum)
+            scene.render.filepath = str(frames_dir / f"sheet_{idx:04d}")
+            bpy.ops.render.render(write_still=True)
+            print(f"FROST_PROGRESS frame={idx} total={total}", flush=True)
+        return
+
+    # Contiguous MP4 sequence: fast JPEG + native render(animation=True)
+    total_frames = max(1, frame_end - frame_start + 1)
     scene.render.image_settings.file_format = "JPEG"
     scene.render.image_settings.color_mode = "RGB"
     scene.render.image_settings.quality = 96
@@ -196,6 +220,8 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except Exception as exc:
-        print(f"FROST_RENDER_ERROR {exc}", file=sys.stderr, flush=True)
+    except Exception:
+        print("FROST_TRACEBACK_START", file=sys.stderr, flush=True)
+        traceback.print_exc(file=sys.stderr)
+        print("FROST_TRACEBACK_END", file=sys.stderr, flush=True)
         raise

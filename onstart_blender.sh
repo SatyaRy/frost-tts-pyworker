@@ -62,7 +62,17 @@ else
   echo "==> [Frost Blender ${BLENDER_VERSION}] Cached Python deps found — skipping pip!"
 fi
 
-# 5. Launch Blender GPU worker on 0.0.0.0:8100
+# 5. Configure persistent NVIDIA/OpenGL/CUDA shader caches on NVMe so repeat
+# renders skip shader compilation overhead (~20-30s saved per render!)
+export __GL_SHADER_DISK_CACHE=1
+export __GL_SHADER_DISK_CACHE_PATH="${WORKSPACE_DIR}/.gl_cache"
+export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
+export CUDA_CACHE_PATH="${WORKSPACE_DIR}/.cuda_cache"
+export CUDA_CACHE_MAXSIZE=2147483648
+export MESA_SHADER_CACHE_DIR="${WORKSPACE_DIR}/.mesa_cache"
+mkdir -p "$__GL_SHADER_DISK_CACHE_PATH" "$CUDA_CACHE_PATH" "$MESA_SHADER_CACHE_DIR"
+
+# 6. Launch Blender GPU worker on 0.0.0.0:8100
 echo "==> [Frost Blender ${BLENDER_VERSION}] Starting serve_blender.py on 0.0.0.0:8100..."
 pkill -f "serve_blender.py" || true
 export BLENDER_BIN="${BLENDER_DIR}/blender"

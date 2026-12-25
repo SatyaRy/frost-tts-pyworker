@@ -30,8 +30,15 @@ fi
 # 2. Install Python dependencies ONCE per persistent container disk (use uv for ~5x faster cold boot)
 if [[ ! -f "$DEPS_MARKER" ]]; then
   echo "==> [Frost FastBoot] First boot: installing VoxCPM2 + FastAPI dependencies..."
+  TORCH_CUDA_TAG=$(python3 -c "import torch; c=(torch.version.cuda or '12.6').replace('.',''); print(f'cu{c}')" 2>/dev/null || echo "cu126")
+  TORCH_VER=$(python3 -c "import torch; print(torch.__version__.split('+')[0])" 2>/dev/null || echo "")
   if command -v uv >/dev/null 2>&1; then
     uv pip install --python "$(which python3)" voxcpm fastapi "uvicorn[standard]" httpx soundfile pydantic huggingface_hub
+    # Ensure torchaudio matches the container's CUDA runtime (avoid PyPI cu13 mismatch on cu12x images)
+    if [[ "$TORCH_CUDA_TAG" == cu12* ]]; then
+      uv pip install --python "$(which python3)" --reinstall --no-deps --index-url "https://download.pytorch.org/whl/${TORCH_CUDA_TAG}" "torchaudio${TORCH_VER:+==${TORCH_VER}}" || \
+      uv pip install --python "$(which python3)" --reinstall --no-deps --index-url "https://download.pytorch.org/whl/${TORCH_CUDA_TAG}" torchaudio || true
+    fi
   else
     PIP_FLAGS=""
     if [[ -z "${VIRTUAL_ENV:-}" ]]; then
@@ -67,6 +74,9 @@ fi
 # 4. Launch fast VoxCPM2 server (VOXCPM_OPTIMIZE=false avoids 2-3 min torch.compile stall with zero quality loss)
 echo "==> [Frost FastBoot] Starting serve_voxcpm2.py on 0.0.0.0:8000..."
 pkill -f "serve_voxcpm2.py" || true
+# Prefer venv NVIDIA cuDNN/cuBLAS libs + host libcuda over /usr/local/cuda/compat (fixes Vast CUDA Error 804)
+NVIDIA_LIBS=$(find /venv/main/lib/python*/site-packages/nvidia -maxdepth 2 -name lib -type d 2>/dev/null | paste -sd: - || true)
+export LD_LIBRARY_PATH="${NVIDIA_LIBS:+${NVIDIA_LIBS}:}/usr/lib/x86_64-linux-gnu:/usr/local/nvidia/lib64"
 export VOXCPM_LOCAL_MODEL_DIR="${MODEL_DIR}"
 export VOXCPM_MODEL_ID="${VOXCPM_MODEL_ID:-ravuthz/VoxCPM2-khmer}"
 export VOXCPM_OPTIMIZE="${VOXCPM_OPTIMIZE:-false}"

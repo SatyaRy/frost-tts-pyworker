@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""FastAPI GPU inference server for VoxCPM2 Khmer TTS (48 kHz studio output).
+
+Supports both direct HTTP serving (`POST /v1/tts/synthesize` -> audio/wav) and
+Vast.ai Serverless PyWorker (`POST /v1/tts/synthesize-json` -> JSON with base64 WAV).
+
+Built-in Khmer "frost" voice presets (studio-isolated 48 kHz vocals + exact transcripts):
+  - frost             (default: Mentor / Wise tone, 10.5s)
+  - frost-mentor      (Mentor / Wise tone, 10.5s)
+  - frost-reflective  (Reflective / Emotional storytelling tone, 10.35s)
+  - frost-encouraging (Encouraging / Warm advice tone, 9.1s)
+  - frost-direct      (Direct / Motivational tone, 7.88s)
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import logging
+import os
+import tempfile
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+import soundfile as sf
+import torch
+from fastapi import FastAPI, Header, HTTPException, Response
+from pydantic import BaseModel, Field
+from voxcpm import VoxCPM
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger("frost.voxcpm2")
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+MODEL_ID = os.getenv("VOXCPM_MODEL_ID", "ravuthz/VoxCPM2-khmer")
+LORA_PATH = os.getenv("VOXCPM_LORA_PATH") or None
+VOICES_DIR = Path(os.getenv("VOXCPM_VOICES_DIR", str(SCRIPT_DIR / "voices")))
+DEFAULT_VOICE_PRESET = os.getenv("VOXCPM_DEFAULT_VOICE_PRESET", "frost")
+DEFAULT_REF_AUDIO = os.getenv("VOXCPM_DEFAULT_REF_AUDIO") or None
+DEFAULT_REF_TEXT_FILE = os.getenv("VOXCPM_DEFAULT_REF_TEXT_FILE") or None
+DEFAULT_REF_TEXT = os.getenv("VOXCPM_DEFAULT_REF_TEXT") or None
+if not DEFAULT_REF_TEXT and DEFAULT_REF_TEXT_FILE and Path(DEFAULT_REF_TEXT_FILE).exists():
+    DEFAULT_REF_TEXT = Path(DEFAULT_REF_TEXT_FILE).read_text(encoding="utf-8").strip()
+API_KEY = os.getenv("TTS_PROVIDER_API_KEY", "")
+
+VOICE_PRESET_MAP: dict[str, tuple[str, str]] = {
+    "frost": ("frost_mentor.wav", "frost_mentor.txt"),
+    "frost-mentor": ("frost_mentor.wav", "frost_mentor.txt"),
+    "frost-reflective": ("frost_reflective.wav", "frost_reflective.txt"),
+    "frost-encouraging": ("frost_encouraging.wav", "frost_encouraging.txt"),
+    "frost-direct": ("frost_direct.wav", "frost_direct.txt"),
+}
+
+state: dict[str, object] = {}
+
+
+def resolve_preset(preset_slug: str | None) -> tuple[str | None, str | None, str]:
+    slug = (preset_slug or DEFAULT_VOICE_PRESET).strip().lower()
+    mapping = VOICE_PRESET_MAP.get(slug)
+    if mapping:
+        wav_path = VOICES_DIR / mapping[0]
+        txt_path = VOICES_DIR / mapping[1]
+        if wav_path.exists():
+            txt = txt_path.read_text(encoding="utf-8").strip() if txt_path.exists() else None
+            return str(wav_path), txt, slug
+
+    if DEFAULT_REF_AUDIO and Path(DEFAULT_REF_AUDIO).exists():
+        return DEFAULT_REF_AUDIO, DEFAULT_REF_TEXT, slug
+
+    fallback_wav = VOICES_DIR / "frost_clean.wav"
+    fallback_txt = VOICES_DIR / "frost.txt"
+    if fallback_wav.exists():
+        txt = fallback_txt.read_text(encoding="utf-8").strip() if fallback_txt.exists() else None
+        return str(fallback_wav), txt, "frost"
+
+    return DEFAULT_REF_AUDIO, DEFAULT_REF_TEXT, slug
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    kwargs: dict[str, object] = {"load_denoiser": False}
+    if LORA_PATH:
+        kwargs["lora_weights_path"] = LORA_PATH
+
+    logger.info("Loading VoxCPM2 model: %s", MODEL_ID)
+    model = VoxCPM.from_pretrained(MODEL_ID, **kwargs)
+    state["model"] = model
+    state["sample_rate"] = int(getattr(model.tts_model, "sample_rate", 48000))
+    state["device"] = "cuda" if torch.cuda.is_available() else "cpu"
+
+    available_presets = [
+        slug for slug, (wav_name, _) in VOICE_PRESET_MAP.items() if (VOICES_DIR / wav_name).exists()
+    ]
+    state["available_presets"] = available_presets
+    logger.info(
+        "FROST_VOXCPM2_READY model=%s device=%s sample_rate=%s presets=%s",
+        MODEL_ID,
+        state["device"],
+        state["sample_rate"],
+        ",".join(available_presets),
+    )
+    yield
+    state.clear()
+
+
+app = FastAPI(title="Frost TTS VoxCPM2-Khmer Worker", lifespan=lifespan)
+
+
+class SynthesizeRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=2000)
+    voice_preset: str | None = None
+    model_id: str | None = None
+    style_prompt: str | None = None
+    reference_audio_url: str | None = None
+    reference_text: str | None = None
+    lora_path: str | None = None
+    cfg_value: float = Field(default=2.0, ge=0.5, le=10.0)
+    inference_timesteps: int = Field(default=10, ge=1, le=50)
+
+
+@app.get("/health")
+async def health():
+    return {
+        "status": "ok" if "model" in state else "loading",
+        "model_id": MODEL_ID,
+        "lora_path": LORA_PATH,
+        "default_voice": DEFAULT_VOICE_PRESET,
+        "available_presets": state.get("available_presets", []),
+        "device": state.get("device", "unknown"),
+        "sample_rate": state.get("sample_rate", 48000),
+    }
+
+
+async def _run_synthesis(payload: SynthesizeRequest) -> tuple[bytes, int, int, str]:
+    model = state.get("model")
+    if model is None:
+        raise HTTPException(status_code=503, detail="Model is still loading")
+
+    if payload.lora_path and payload.lora_path != LORA_PATH:
+        logger.warning(
+            "Requested lora_path=%s differs from loaded VOXCPM_LORA_PATH=%s; using loaded weights",
+            payload.lora_path,
+            LORA_PATH,
+        )
+
+    preset_wav, preset_txt, resolved_preset = resolve_preset(payload.voice_preset)
+
+    ref_wav_path: str | None = None
+    prompt_text: str | None = payload.reference_text
+    temp_file: Path | None = None
+
+    ref_source = payload.reference_audio_url or preset_wav
+    if not payload.reference_audio_url:
+        prompt_text = preset_txt or payload.reference_text
+
+    try:
+        if ref_source:
+            if ref_source.startswith(("http://", "https://")):
+                async with httpx.AsyncClient(timeout=20.0) as client:
+                    resp = await client.get(ref_source)
+                    resp.raise_for_status()
+                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+                    tf.write(resp.content)
+                    ref_wav_path = tf.name
+                    temp_file = Path(tf.name)
+            else:
+                local_ref = Path(ref_source)
+                if not local_ref.exists():
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Reference audio file not found on worker: {ref_source}",
+                    )
+                ref_wav_path = str(local_ref)
+
+        # VoxCPM2 official generation modes (openbmb/VoxCPM2):
+        # 1. Ultimate Cloning: reference_wav_path + prompt_wav_path + prompt_text
+        # 2. Controllable Cloning: reference_wav_path + optional (style_prompt) prefix
+        # 3. Voice Design: optional (style_prompt) prefix, no reference audio
+        use_ultimate_cloning = bool(ref_wav_path and prompt_text)
+        text_input = (
+            f"({payload.style_prompt}){payload.text}"
+            if payload.style_prompt and not use_ultimate_cloning
+            else payload.text
+        )
+
+        generate_kwargs: dict[str, object] = {
+            "text": text_input,
+            "cfg_value": payload.cfg_value,
+            "inference_timesteps": payload.inference_timesteps,
+        }
+        if use_ultimate_cloning:
+            generate_kwargs["reference_wav_path"] = ref_wav_path
+            generate_kwargs["prompt_wav_path"] = ref_wav_path
+            generate_kwargs["prompt_text"] = prompt_text
+        elif ref_wav_path:
+            generate_kwargs["reference_wav_path"] = ref_wav_path
+
+        wav = model.generate(**generate_kwargs)
+
+        sample_rate = int(state.get("sample_rate", 48000))
+        duration_ms = int((len(wav) / sample_rate) * 1000)
+
+        buffer = io.BytesIO()
+        sf.write(buffer, wav, sample_rate, format="WAV", subtype="PCM_16")
+        return buffer.getvalue(), sample_rate, duration_ms, resolved_preset
+    finally:
+        if temp_file and temp_file.exists():
+            temp_file.unlink(missing_ok=True)
+
+
+def _check_auth(authorization: str | None) -> None:
+    if API_KEY:
+        expected = f"Bearer {API_KEY}"
+        if authorization != expected:
+            raise HTTPException(status_code=401, detail="Invalid API key")
+
+
+@app.post("/v1/tts/synthesize")
+async def synthesize(
+    payload: SynthesizeRequest,
+    authorization: str | None = Header(default=None),
+):
+    _check_auth(authorization)
+    wav_bytes, sample_rate, duration_ms, resolved_preset = await _run_synthesis(payload)
+    return Response(
+        content=wav_bytes,
+        media_type="audio/wav",
+        headers={
+            "X-Sample-Rate": str(sample_rate),
+            "X-Duration-Ms": str(duration_ms),
+            "X-Voice-Preset": resolved_preset,
+        },
+    )
+
+
+@app.post("/v1/tts/synthesize-json")
+async def synthesize_json(
+    payload: SynthesizeRequest,
+    authorization: str | None = Header(default=None),
+):
+    _check_auth(authorization)
+    wav_bytes, sample_rate, duration_ms, resolved_preset = await _run_synthesis(payload)
+    return {
+        "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
+        "content_type": "audio/wav",
+        "sample_rate": sample_rate,
+        "duration_ms": duration_ms,
+        "voice_preset": resolved_preset,
+        "model_id": MODEL_ID,
+    }
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        app,
+        host=os.getenv("HOST", "0.0.0.0"),
+        port=int(os.getenv("PORT", "8000")),
+    )

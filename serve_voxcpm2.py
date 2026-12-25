@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import json
 import logging
 import os
 import tempfile
@@ -26,6 +27,7 @@ import torch
 from fastapi import FastAPI, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 from voxcpm import VoxCPM
+from voxcpm.model.voxcpm import LoRAConfig
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("frost.voxcpm2")
@@ -56,10 +58,46 @@ API_KEY = os.getenv("TTS_PROVIDER_API_KEY", "")
 
 VOICE_PRESET_MAP: dict[str, tuple[str, str, bool]] = {
     # slug: (wav_filename, txt_filename, uses_rcb_lora)
-    # Strictly one voice each for frost and rcb (initial smooth 1x Ultimate Cloning).
+    # frost -> Base VoxCPM2 Ultimate Cloning (deep wise narrator)
+    # rcb   -> VoxCPM2 + RCB Mood LoRA Controllable Cloning (expressive Khmer animation actor)
     "frost": ("frost_mentor.wav", "frost_mentor.txt", False),
-    "rcb": ("rcb_ref.wav", "rcb_ref.txt", False),
+    "rcb": ("rcb_ref.wav", "rcb_ref.txt", True),
 }
+
+MOOD_STYLE_PRESETS: dict[str, str] = {
+    "neutral": "warm, natural conversational tone, clear smooth delivery",
+    "conversational": "warm, natural conversational tone, clear smooth delivery",
+    "calm": "calm, warm, smooth relaxed storytelling voice, steady pace",
+    "warm": "warm, friendly, natural conversational tone, clear smooth delivery",
+    "playful": "playful, lively, cheerful teasing tone, expressive dynamic pitch",
+    "cheerful": "cheerful, upbeat, friendly expressive tone, animated pitch",
+    "happy": "happy, upbeat, cheerful enthusiastic tone, lively delivery",
+    "excited": "excited, enthusiastic, upbeat energetic triumphant tone, animated pitch, fast energetic pace",
+    "intense": "intense, firm, emphatic loud voice, strong projection, dynamic expression",
+    "angry": "angry, intense, firm loud voice, strong emphatic projection, frustrated",
+    "sad": "sad, soft, gentle, slow measured pace, melancholic low volume, heartfelt",
+    "scared": "scared, panicked, urgent startled voice, fast tense pace, high pitch",
+    "whisper": "whispering, quiet secretive tone, nervous, close microphone, soft breathy voice",
+    "serious": "serious, confident, deep steady voice, firm authoritative delivery",
+    "sarcastic": "sarcastic, playful teasing tone, dry expressive pitch swings",
+}
+
+
+def _resolve_style_prompt(style_prompt: str | None, mood: str | None) -> str | None:
+    if style_prompt and style_prompt.strip():
+        key = style_prompt.strip().lower().replace(" ", "_").replace("-", "_")
+        return MOOD_STYLE_PRESETS.get(key, style_prompt.strip())
+    if mood and mood.strip():
+        key = mood.strip().lower().replace(" ", "_").replace("-", "_")
+        return MOOD_STYLE_PRESETS.get(key, mood.strip())
+    return None
+
+
+def _load_lora_config(lora_dir: str) -> LoRAConfig:
+    cfg_path = Path(lora_dir) / "lora_config.json"
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    lc_dict = raw.get("lora_config", raw) if isinstance(raw, dict) else {}
+    return LoRAConfig(**lc_dict)
 
 state: dict[str, object] = {}
 
@@ -119,9 +157,10 @@ async def lifespan(_app: FastAPI):
     }
     has_rcb_lora = False
     if RCB_LORA_PATH and (Path(RCB_LORA_PATH) / "lora_config.json").is_file():
+        kwargs["lora_config"] = _load_lora_config(RCB_LORA_PATH)
         kwargs["lora_weights_path"] = RCB_LORA_PATH
         has_rcb_lora = True
-        logger.info("Loading VoxCPM2 model %s with RCB LoRA at %s (optimize=%s)", MODEL_ID, RCB_LORA_PATH, OPTIMIZE_MODEL)
+        logger.info("Loading VoxCPM2 model %s with RCB Mood LoRA at %s (optimize=%s)", MODEL_ID, RCB_LORA_PATH, OPTIMIZE_MODEL)
     else:
         logger.info("Loading base VoxCPM2 model: %s (optimize=%s, no RCB LoRA)", MODEL_ID, OPTIMIZE_MODEL)
 
@@ -179,6 +218,7 @@ class SynthesizeRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=2000)
     voice_preset: str | None = None
     model_id: str | None = None
+    mood: str | None = None
     style_prompt: str | None = None
     reference_audio_url: str | None = None
     reference_text: str | None = None
@@ -237,10 +277,19 @@ async def _run_synthesis(payload: SynthesizeRequest) -> tuple[bytes, int, int, s
                     )
                 ref_wav_path = str(local_ref)
 
-        use_ultimate_cloning = bool(ref_wav_path and prompt_text)
+        resolved_style = _resolve_style_prompt(payload.style_prompt, payload.mood)
+        # For mood-trained LoRA actors (rcb) or explicit mood overrides, use Controllable Voice Cloning
+        # (reference_wav_path ONLY + parenthetical style prompt) so emotion/acting is never overridden
+        # by flat audio continuation. Keep Ultimate Cloning for default narrator (frost).
+        use_controllable_mood = bool(enable_lora or payload.mood)
+        use_ultimate_cloning = bool(ref_wav_path and prompt_text and not use_controllable_mood)
+
+        effective_style = resolved_style or (
+            MOOD_STYLE_PRESETS["neutral"] if enable_lora else None
+        )
         text_input = (
-            f"({payload.style_prompt}){payload.text}"
-            if payload.style_prompt and not use_ultimate_cloning
+            f"({effective_style}){payload.text}"
+            if effective_style and not use_ultimate_cloning
             else payload.text
         )
 

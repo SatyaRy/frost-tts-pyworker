@@ -48,6 +48,18 @@ else
   echo "==> [Frost FastBoot] Cached NVMe weights found (${MODEL_DIR}) — skipping HuggingFace download!"
 fi
 
+# 3b. Pre-download RCB Mood LoRA (r=64, alpha=128) ONCE onto local NVMe disk for instant mood acting
+export RCB_LORA_DIR="${WORKSPACE_DIR}/models/lora/rcb"
+export RCB_LORA_RELEASE_TAG="${RCB_LORA_RELEASE_TAG:-rcb-mood-lora-v1}"
+mkdir -p "$RCB_LORA_DIR"
+if [[ ! -f "${RCB_LORA_DIR}/lora_weights.safetensors" || ! -f "${RCB_LORA_DIR}/lora_config.json" ]]; then
+  echo "==> [Frost FastBoot] Caching RCB Mood LoRA (${RCB_LORA_RELEASE_TAG}) to ${RCB_LORA_DIR}..."
+  curl -fsSL "https://github.com/SatyaRy/frost-tts-pyworker/releases/download/${RCB_LORA_RELEASE_TAG}/lora_config.json" -o "${RCB_LORA_DIR}/lora_config.json" || true
+  curl -fsSL "https://github.com/SatyaRy/frost-tts-pyworker/releases/download/${RCB_LORA_RELEASE_TAG}/lora_weights.safetensors" -o "${RCB_LORA_DIR}/lora_weights.safetensors" || true
+else
+  echo "==> [Frost FastBoot] Cached RCB Mood LoRA found (${RCB_LORA_DIR}) — skipping download!"
+fi
+
 # 4. Launch fast VoxCPM2 server (VOXCPM_OPTIMIZE=false avoids 2-3 min torch.compile stall with zero quality loss)
 echo "==> [Frost FastBoot] Starting serve_voxcpm2.py on 0.0.0.0:8000..."
 pkill -f "serve_voxcpm2.py" || true
@@ -55,6 +67,7 @@ export VOXCPM_LOCAL_MODEL_DIR="${MODEL_DIR}"
 export VOXCPM_MODEL_ID="${VOXCPM_MODEL_ID:-ravuthz/VoxCPM2-khmer}"
 export VOXCPM_OPTIMIZE="${VOXCPM_OPTIMIZE:-false}"
 export VOXCPM_VOICES_DIR="${SERVER_DIR}/voices"
+export VOXCPM_RCB_LORA_PATH="${RCB_LORA_DIR}"
 export VOXCPM_DEFAULT_VOICE_PRESET="${VOXCPM_DEFAULT_VOICE_PRESET:-frost}"
 export HOST="0.0.0.0"
 export PORT="8000"

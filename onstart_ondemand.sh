@@ -48,20 +48,7 @@ else
   echo "==> [Frost FastBoot] Cached NVMe weights found (${MODEL_DIR}) — skipping HuggingFace download!"
 fi
 
-# 4. Optional RCB LoRA checkpoint (only create directory if archive actually downloads cleanly)
-RCB_LORA_URL="${VOXCPM_RCB_LORA_URL:-https://github.com/SatyaRy/frost-tts-pyworker/releases/download/rcb-lora-v1/rcb_lora.tar.gz}"
-if [[ ! -f "${SERVER_DIR}/lora/rcb/lora_config.json" ]]; then
-  if curl -fsSL "$RCB_LORA_URL" -o /tmp/rcb_lora.tar.gz 2>/dev/null; then
-    mkdir -p "${SERVER_DIR}/lora/rcb"
-    tar -xzf /tmp/rcb_lora.tar.gz -C "${SERVER_DIR}/lora/rcb"
-    rm -f /tmp/rcb_lora.tar.gz
-    echo "==> [Frost FastBoot] Loaded RCB LoRA checkpoint into ${SERVER_DIR}/lora/rcb"
-  else
-    rm -rf "${SERVER_DIR}/lora/rcb" /tmp/rcb_lora.tar.gz
-  fi
-fi
-
-# 5. Launch fast VoxCPM2 server (VOXCPM_OPTIMIZE=false avoids 2-3 min torch.compile stall with zero quality loss)
+# 4. Launch fast VoxCPM2 server (VOXCPM_OPTIMIZE=false avoids 2-3 min torch.compile stall with zero quality loss)
 echo "==> [Frost FastBoot] Starting serve_voxcpm2.py on 0.0.0.0:8000..."
 pkill -f "serve_voxcpm2.py" || true
 export VOXCPM_LOCAL_MODEL_DIR="${MODEL_DIR}"

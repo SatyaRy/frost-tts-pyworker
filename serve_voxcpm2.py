@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
 """FastAPI GPU inference server for VoxCPM2 Khmer TTS (48 kHz studio output).
 
-Supports atomic multi-actor switching with zero cross-actor bleed:
-  - rcb               -> Fine-tuned VoxCPM2 LoRA enabled + rcb vocal anchor
-  - frost             -> Base VoxCPM2-khmer (LoRA disabled) + studio frost_mentor
-  - frost-mentor      -> Base VoxCPM2-khmer (LoRA disabled) + studio frost_mentor
-  - frost-reflective  -> Base VoxCPM2-khmer (LoRA disabled) + studio frost_reflective
-  - frost-encouraging -> Base VoxCPM2-khmer (LoRA disabled) + studio frost_encouraging
-  - frost-direct      -> Base VoxCPM2-khmer (LoRA disabled) + studio frost_direct
+Supports strictly two clean native Khmer actors (1 model each):
+  - frost -> Base VoxCPM2-khmer + studio frost_mentor vocal anchor (default)
+  - rcb   -> Base VoxCPM2-khmer + studio rcb_ref vocal anchor (initial smooth 1x voice)
 
 Supports both direct HTTP (`POST /v1/tts/synthesize` -> audio/wav) and
 Vast.ai Serverless PyWorker (`POST /v1/tts/synthesize-json` -> JSON with base64 WAV).
@@ -60,12 +56,9 @@ API_KEY = os.getenv("TTS_PROVIDER_API_KEY", "")
 
 VOICE_PRESET_MAP: dict[str, tuple[str, str, bool]] = {
     # slug: (wav_filename, txt_filename, uses_rcb_lora)
-    "rcb": ("rcb_ref.wav", "rcb_ref.txt", True),
+    # Strictly one voice each for frost and rcb (initial smooth 1x Ultimate Cloning).
     "frost": ("frost_mentor.wav", "frost_mentor.txt", False),
-    "frost-mentor": ("frost_mentor.wav", "frost_mentor.txt", False),
-    "frost-reflective": ("frost_reflective.wav", "frost_reflective.txt", False),
-    "frost-encouraging": ("frost_encouraging.wav", "frost_encouraging.txt", False),
-    "frost-direct": ("frost_direct.wav", "frost_direct.txt", False),
+    "rcb": ("rcb_ref.wav", "rcb_ref.txt", False),
 }
 
 state: dict[str, object] = {}

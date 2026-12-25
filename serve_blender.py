@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Ultra-fast, low-memory FastAPI GPU Blender 4.3 LTS render worker.
+"""Ultra-fast, low-memory FastAPI GPU Blender 5.3.1 render worker.
 
 - Constant <2 MB RAM for uploads and downloads (chunked disk streaming).
-- Runs Cycles OptiX/CUDA + GPU OIDN + Persistent BVH via blender_render_hook.py.
+- Runs Blender 5.3.1 EEVEE (GPU EGL for blazing 2D/RickClip3000 animations) or
+  Cycles OptiX/CUDA + GPU OIDN + Persistent BVH via blender_render_hook.py.
 - Encodes MP4 via ffmpeg (NVENC when available, else fast libx264 -movflags +faststart)
-  and immediately deletes raw PNG frames so disk stays tiny.
+  and immediately deletes raw JPEG frames so disk stays tiny.
 - Serializes GPU renders with asyncio.Semaphore(1) to prevent VRAM OOM.
 """
 
@@ -59,7 +60,7 @@ def detect_blender_version() -> str:
         out = subprocess.check_output([BLENDER_BIN, "--version"], timeout=5, text=True)
         return out.splitlines()[0].strip()
     except Exception:
-        return "Blender 4.3 LTS"
+        return "Blender 5.3.1"
 
 
 def has_nvenc() -> bool:
@@ -104,7 +105,7 @@ class JobState:
 jobs: dict[str, JobState] = {}
 render_semaphore = asyncio.Semaphore(1)
 
-app = FastAPI(title="Frost Blender 4.3 LTS GPU Render Worker")
+app = FastAPI(title="Frost Blender 5.3.1 GPU Render Worker")
 
 
 def _check_auth(authorization: str | None) -> None:
@@ -130,15 +131,15 @@ class RenderJobPayload(BaseModel):
     script: str | None = None
     script_url: str | None = None
     blend_url: str | None = None
-    engine: str = "CYCLES"
-    preset: str = "fast"
+    engine: str = "BLENDER_EEVEE"
+    preset: str = "2d"
     output_format: str = "mp4"
     width: int = Field(default=1920, ge=128, le=4096)
     height: int = Field(default=1080, ge=128, le=4096)
     fps: int = Field(default=24, ge=1, le=120)
     frame_start: int = Field(default=1, ge=0)
     frame_end: int = Field(default=120, ge=0)
-    samples: int = Field(default=32, ge=1, le=2048)
+    samples: int = Field(default=16, ge=1, le=2048)
     adaptive_threshold: float = Field(default=0.025, ge=0.001, le=0.5)
     max_bounces: int = Field(default=6, ge=1, le=32)
     tile_size: int = Field(default=512, ge=64, le=2048)
@@ -175,7 +176,8 @@ async def _encode_mp4(
     output_mp4: Path,
     audio_path: Path | None,
 ) -> None:
-    input_pattern = str(frames_dir / "frame_%06d.png")
+    ext = "jpg" if any(frames_dir.glob("*.jpg")) else "png"
+    input_pattern = str(frames_dir / f"frame_%06d.{ext}")
     cmd = [
         "ffmpeg",
         "-y",
@@ -464,15 +466,15 @@ async def upload_and_render(
     request: Request,
     filename: str = Query(default="scene.blend"),
     title: str = Query(default="Untitled Animation"),
-    engine: str = Query(default="CYCLES"),
-    preset: str = Query(default="fast"),
+    engine: str = Query(default="BLENDER_EEVEE"),
+    preset: str = Query(default="2d"),
     output_format: str = Query(default="mp4"),
     width: int = Query(default=1920),
     height: int = Query(default=1080),
     fps: int = Query(default=24),
     frame_start: int = Query(default=1),
     frame_end: int = Query(default=120),
-    samples: int = Query(default=32),
+    samples: int = Query(default=16),
     adaptive_threshold: float = Query(default=0.025),
     max_bounces: int = Query(default=6),
     tile_size: int = Query(default=512),

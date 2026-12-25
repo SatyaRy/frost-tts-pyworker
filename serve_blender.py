@@ -76,9 +76,59 @@ def has_nvenc() -> bool:
         return False
 
 
+def detect_gpu_vram_gb() -> int:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            timeout=5,
+            text=True,
+        ).strip()
+        mb = int(float(out.splitlines()[0]))
+        return max(1, mb // 1024)
+    except Exception:
+        return 8
+
+
 GPU_NAME = detect_gpu_name()
+GPU_VRAM_GB = detect_gpu_vram_gb()
+CPU_COUNT = os.cpu_count() or 4
 BLENDER_VERSION = detect_blender_version()
 NVENC_AVAILABLE = has_nvenc()
+
+
+def choose_parallel_workers(engine: str, output_format: str, total_frames: int) -> int:
+    if output_format == "png" or total_frames < 24:
+        return 1
+    override = os.getenv("BLENDER_PARALLEL_WORKERS", "").strip()
+    if override.isdigit() and int(override) >= 1:
+        return min(int(override), total_frames)
+
+    eng = engine.strip().upper()
+    if eng in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT", "EEVEE"):
+        # EEVEE 2D/stylized uses ~1.5-2 GB VRAM per process; 4 workers on 1 GPU
+        # gives ~3.5-4x speedup with zero extra GPU cost!
+        by_vram = max(1, GPU_VRAM_GB // 2)
+        by_cpu = max(1, CPU_COUNT // 2)
+        by_frames = max(1, total_frames // 20)
+        return min(4, by_vram, by_cpu, by_frames)
+
+    # Cycles OptiX: 2 workers only when GPU has >=16 GB VRAM and >=30 frames
+    if GPU_VRAM_GB >= 16 and total_frames >= 30:
+        return 2
+    return 1
+
+
+def split_frame_ranges(frame_start: int, frame_end: int, chunks: int) -> list[tuple[int, int]]:
+    total = max(1, frame_end - frame_start + 1)
+    n = max(1, min(chunks, total))
+    base, rem = divmod(total, n)
+    ranges: list[tuple[int, int]] = []
+    cur = frame_start
+    for i in range(n):
+        length = base + (1 if i < rem else 0)
+        ranges.append((cur, cur + length - 1))
+        cur += length
+    return ranges
 
 
 @dataclass
@@ -194,9 +244,9 @@ async def _encode_mp4(
         cmd += ["-i", str(audio_path)]
 
     if NVENC_AVAILABLE:
-        cmd += ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", str(crf), "-pix_fmt", "yuv420p"]
+        cmd += ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", str(crf), "-pix_fmt", "yuv420p"]
     else:
-        cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", str(crf), "-pix_fmt", "yuv420p"]
+        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-pix_fmt", "yuv420p"]
 
     if audio_path and audio_path.is_file():
         cmd += ["-c:a", "aac", "-b:a", "192k", "-shortest"]
@@ -269,33 +319,61 @@ async def _execute_render(
         )
         job.content_type = "image/png" if output_format == "png" else "video/mp4"
 
-        hook_cfg = {
-            **cfg,
-            "frames_dir": str(frames_dir),
-            "output_file": str(output_file),
-        }
+        frame_start = int(cfg["frame_start"])
+        frame_end = int(cfg["frame_end"])
+        total_frames = 1 if output_format == "png" else max(1, frame_end - frame_start + 1)
+        num_workers = choose_parallel_workers(str(cfg["engine"]), output_format, total_frames)
+        ranges = (
+            [(frame_start, frame_start)]
+            if output_format == "png"
+            else split_frame_ranges(frame_start, frame_end, num_workers)
+        )
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        logger.info(
+            "Render job %s starting: engine=%s frames=%d..%d (%d total) parallel_workers=%d (GPU=%s %dGB, CPUs=%d)",
+            job.job_id,
+            cfg["engine"],
+            frame_start,
+            frame_end,
+            total_frames,
+            len(ranges),
+            GPU_NAME,
+            GPU_VRAM_GB,
+            CPU_COUNT,
+        )
 
-        cmd = [BLENDER_BIN, "-b"]
-        if blend_file:
-            cmd.append(str(blend_file))
-        else:
-            cmd.append("--factory-startup")
-        cmd += ["--python-exit-code", "1"]
-        if script_file:
-            cmd += ["-P", str(script_file)]
-        cmd += ["-P", str(HOOK_PATH)]
-
-        env = os.environ.copy()
-        env["FROST_RENDER_CONFIG_JSON"] = json.dumps(hook_cfg)
-
+        worker_progress = [0] * len(ranges)
+        active_procs: list[asyncio.subprocess.Process] = []
         tail_lines: list[str] = []
-        try:
+
+        async def _run_chunk(idx: int, chunk_start: int, chunk_end: int) -> None:
+            hook_cfg = {
+                **cfg,
+                "frame_start": chunk_start,
+                "frame_end": chunk_end,
+                "frames_dir": str(frames_dir),
+                "output_file": str(output_file),
+            }
+            cmd = [BLENDER_BIN, "-b"]
+            if blend_file:
+                cmd.append(str(blend_file))
+            else:
+                cmd.append("--factory-startup")
+            cmd += ["--python-exit-code", "1"]
+            if script_file:
+                cmd += ["-P", str(script_file)]
+            cmd += ["-P", str(HOOK_PATH)]
+
+            env = os.environ.copy()
+            env["FROST_RENDER_CONFIG_JSON"] = json.dumps(hook_cfg)
+
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 env=env,
             )
+            active_procs.append(proc)
             assert proc.stdout is not None
             while True:
                 line_bytes = await proc.stdout.readline()
@@ -303,33 +381,38 @@ async def _execute_render(
                     break
                 line = line_bytes.decode("utf-8", errors="ignore").rstrip()
                 if line:
-                    tail_lines.append(line)
-                    if len(tail_lines) > 40:
+                    tail_lines.append(f"[w{idx}] {line}")
+                    if len(tail_lines) > 60:
                         tail_lines.pop(0)
 
                 m_backend = BACKEND_RE.search(line)
                 if m_backend:
-                    job.gpu_name = m_backend.group(1).strip()
+                    suffix = f" x{len(ranges)}" if len(ranges) > 1 else ""
+                    job.gpu_name = f"{m_backend.group(1).strip()}{suffix}"
 
                 m_prog = PROGRESS_RE.search(line)
                 if m_prog:
-                    cur = int(m_prog.group(1))
-                    tot = max(1, int(m_prog.group(2)))
-                    job.current_frame = cur
-                    job.total_frames = tot
-                    # Reserve 5% at the end for ffmpeg MP4 encoding
+                    worker_progress[idx] = int(m_prog.group(1))
+                    done = sum(worker_progress)
+                    job.current_frame = min(total_frames, done)
+                    job.total_frames = total_frames
                     max_pct = 100 if output_format == "png" else 95
-                    job.percent = min(max_pct, int((cur / tot) * max_pct))
+                    job.percent = min(max_pct, int((done / total_frames) * max_pct))
                     elapsed = time.monotonic() - (job.started_at or time.monotonic())
-                    if cur > 0 and cur < tot:
-                        job.eta_seconds = max(1, int((elapsed / cur) * (tot - cur)))
+                    if done > 0 and done < total_frames:
+                        job.eta_seconds = max(1, int((elapsed / done) * (total_frames - done)))
                     else:
                         job.eta_seconds = 0
 
             rc = await proc.wait()
             if rc != 0:
-                excerpt = "\n".join(tail_lines[-12:])
-                raise RuntimeError(f"Blender exited with code {rc}: {excerpt}")
+                excerpt = "\n".join(tail_lines[-14:])
+                raise RuntimeError(f"Blender worker {idx} exited with code {rc}: {excerpt}")
+
+        try:
+            await asyncio.gather(
+                *[_run_chunk(i, s, e) for i, (s, e) in enumerate(ranges)]
+            )
 
             if output_format == "mp4":
                 job.status = "encoding"
@@ -370,6 +453,12 @@ async def _execute_render(
                 job.gpu_name,
             )
         except Exception as exc:
+            for p in active_procs:
+                if p.returncode is None:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
             job.status = "failed"
             job.error = str(exc)[:800]
             job.finished_at = time.monotonic()

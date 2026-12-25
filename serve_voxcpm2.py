@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """FastAPI GPU inference server for VoxCPM2 Khmer TTS (48 kHz studio output).
 
-Supports both direct HTTP serving (`POST /v1/tts/synthesize` -> audio/wav) and
-Vast.ai Serverless PyWorker (`POST /v1/tts/synthesize-json` -> JSON with base64 WAV).
+Supports atomic multi-actor switching with zero cross-actor bleed:
+  - rcb               -> Fine-tuned VoxCPM2 LoRA enabled + rcb vocal anchor
+  - frost             -> Base VoxCPM2-khmer (LoRA disabled) + studio frost_mentor
+  - frost-mentor      -> Base VoxCPM2-khmer (LoRA disabled) + studio frost_mentor
+  - frost-reflective  -> Base VoxCPM2-khmer (LoRA disabled) + studio frost_reflective
+  - frost-encouraging -> Base VoxCPM2-khmer (LoRA disabled) + studio frost_encouraging
+  - frost-direct      -> Base VoxCPM2-khmer (LoRA disabled) + studio frost_direct
 
-Built-in Khmer "frost" voice presets (studio-isolated 48 kHz vocals + exact transcripts):
-  - frost             (default: Mentor / Wise tone, 10.5s)
-  - frost-mentor      (Mentor / Wise tone, 10.5s)
-  - frost-reflective  (Reflective / Emotional storytelling tone, 10.35s)
-  - frost-encouraging (Encouraging / Warm advice tone, 9.1s)
-  - frost-direct      (Direct / Motivational tone, 7.88s)
+Supports both direct HTTP (`POST /v1/tts/synthesize` -> audio/wav) and
+Vast.ai Serverless PyWorker (`POST /v1/tts/synthesize-json` -> JSON with base64 WAV).
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import logging
@@ -34,9 +36,12 @@ logger = logging.getLogger("frost.voxcpm2")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 MODEL_ID = os.getenv("VOXCPM_MODEL_ID", "ravuthz/VoxCPM2-khmer")
-LORA_PATH = os.getenv("VOXCPM_LORA_PATH") or None
 VOICES_DIR = Path(os.getenv("VOXCPM_VOICES_DIR", str(SCRIPT_DIR / "voices")))
 DEFAULT_VOICE_PRESET = os.getenv("VOXCPM_DEFAULT_VOICE_PRESET", "frost")
+DEFAULT_RCB_LORA_DIR = SCRIPT_DIR / "lora" / "rcb"
+RCB_LORA_PATH = os.getenv("VOXCPM_RCB_LORA_PATH") or os.getenv("VOXCPM_LORA_PATH") or (
+    str(DEFAULT_RCB_LORA_DIR) if DEFAULT_RCB_LORA_DIR.exists() else None
+)
 DEFAULT_REF_AUDIO = os.getenv("VOXCPM_DEFAULT_REF_AUDIO") or None
 DEFAULT_REF_TEXT_FILE = os.getenv("VOXCPM_DEFAULT_REF_TEXT_FILE") or None
 DEFAULT_REF_TEXT = os.getenv("VOXCPM_DEFAULT_REF_TEXT") or None
@@ -44,67 +49,91 @@ if not DEFAULT_REF_TEXT and DEFAULT_REF_TEXT_FILE and Path(DEFAULT_REF_TEXT_FILE
     DEFAULT_REF_TEXT = Path(DEFAULT_REF_TEXT_FILE).read_text(encoding="utf-8").strip()
 API_KEY = os.getenv("TTS_PROVIDER_API_KEY", "")
 
-VOICE_PRESET_MAP: dict[str, tuple[str, str]] = {
-    "frost": ("frost_mentor.wav", "frost_mentor.txt"),
-    "frost-mentor": ("frost_mentor.wav", "frost_mentor.txt"),
-    "frost-reflective": ("frost_reflective.wav", "frost_reflective.txt"),
-    "frost-encouraging": ("frost_encouraging.wav", "frost_encouraging.txt"),
-    "frost-direct": ("frost_direct.wav", "frost_direct.txt"),
+VOICE_PRESET_MAP: dict[str, tuple[str, str, bool]] = {
+    # slug: (wav_filename, txt_filename, uses_rcb_lora)
+    "rcb": ("rcb_ref.wav", "rcb_ref.txt", True),
+    "frost": ("frost_mentor.wav", "frost_mentor.txt", False),
+    "frost-mentor": ("frost_mentor.wav", "frost_mentor.txt", False),
+    "frost-reflective": ("frost_reflective.wav", "frost_reflective.txt", False),
+    "frost-encouraging": ("frost_encouraging.wav", "frost_encouraging.txt", False),
+    "frost-direct": ("frost_direct.wav", "frost_direct.txt", False),
 }
 
 state: dict[str, object] = {}
+_gen_lock = asyncio.Lock()
 
 
-def resolve_preset(preset_slug: str | None) -> tuple[str | None, str | None, str]:
+def resolve_preset(preset_slug: str | None) -> tuple[str | None, str | None, str, bool]:
     slug = (preset_slug or DEFAULT_VOICE_PRESET).strip().lower()
     mapping = VOICE_PRESET_MAP.get(slug)
     if mapping:
-        wav_path = VOICES_DIR / mapping[0]
-        txt_path = VOICES_DIR / mapping[1]
-        if wav_path.exists():
-            txt = txt_path.read_text(encoding="utf-8").strip() if txt_path.exists() else None
-            return str(wav_path), txt, slug
+        wav_name, txt_name, uses_lora = mapping
+        wav_path = VOICES_DIR / wav_name
+        txt_path = VOICES_DIR / txt_name
+        wav_str = str(wav_path) if wav_path.exists() else None
+        txt_str = txt_path.read_text(encoding="utf-8").strip() if txt_path.exists() else None
+        return wav_str, txt_str, slug, uses_lora
 
     if DEFAULT_REF_AUDIO and Path(DEFAULT_REF_AUDIO).exists():
-        return DEFAULT_REF_AUDIO, DEFAULT_REF_TEXT, slug
+        return DEFAULT_REF_AUDIO, DEFAULT_REF_TEXT, slug, False
 
-    fallback_wav = VOICES_DIR / "frost_clean.wav"
-    fallback_txt = VOICES_DIR / "frost.txt"
+    fallback_wav = VOICES_DIR / "frost_mentor.wav"
+    fallback_txt = VOICES_DIR / "frost_mentor.txt"
     if fallback_wav.exists():
         txt = fallback_txt.read_text(encoding="utf-8").strip() if fallback_txt.exists() else None
-        return str(fallback_wav), txt, "frost"
+        return str(fallback_wav), txt, "frost", False
 
-    return DEFAULT_REF_AUDIO, DEFAULT_REF_TEXT, slug
+    return DEFAULT_REF_AUDIO, DEFAULT_REF_TEXT, slug, False
+
+
+def _set_lora_enabled(model: VoxCPM, enabled: bool) -> bool:
+    tts_model = getattr(model, "tts_model", None)
+    if tts_model is not None and hasattr(tts_model, "set_lora_enabled"):
+        tts_model.set_lora_enabled(enabled)
+        return enabled
+    return False
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     kwargs: dict[str, object] = {"load_denoiser": False}
-    if LORA_PATH:
-        kwargs["lora_weights_path"] = LORA_PATH
+    has_rcb_lora = False
+    if RCB_LORA_PATH and Path(RCB_LORA_PATH).exists():
+        kwargs["lora_weights_path"] = RCB_LORA_PATH
+        has_rcb_lora = True
+        logger.info("Loading VoxCPM2 model %s with RCB LoRA at %s", MODEL_ID, RCB_LORA_PATH)
+    else:
+        logger.info("Loading base VoxCPM2 model: %s (no RCB LoRA directory found)", MODEL_ID)
 
-    logger.info("Loading VoxCPM2 model: %s", MODEL_ID)
     model = VoxCPM.from_pretrained(MODEL_ID, **kwargs)
+    if has_rcb_lora:
+        # Default to LoRA disabled until actor='rcb' is explicitly requested.
+        _set_lora_enabled(model, False)
+
     state["model"] = model
+    state["has_rcb_lora"] = has_rcb_lora
     state["sample_rate"] = int(getattr(model.tts_model, "sample_rate", 48000))
     state["device"] = "cuda" if torch.cuda.is_available() else "cpu"
 
     available_presets = [
-        slug for slug, (wav_name, _) in VOICE_PRESET_MAP.items() if (VOICES_DIR / wav_name).exists()
+        slug
+        for slug, (wav_name, _, uses_lora) in VOICE_PRESET_MAP.items()
+        if (VOICES_DIR / wav_name).exists() or (uses_lora and has_rcb_lora)
     ]
     state["available_presets"] = available_presets
     logger.info(
-        "FROST_VOXCPM2_READY model=%s device=%s sample_rate=%s presets=%s",
+        "FROST_VOXCPM2_READY model=%s device=%s sample_rate=%s has_rcb_lora=%s presets=%s",
         MODEL_ID,
         state["device"],
         state["sample_rate"],
+        has_rcb_lora,
         ",".join(available_presets),
     )
     yield
     state.clear()
 
 
-app = FastAPI(title="Frost TTS VoxCPM2-Khmer Worker", lifespan=lifespan)
+app = FastAPI(title="Frost TTS VoxCPM2-Khmer Multi-Actor Worker", lifespan=lifespan)
 
 
 class SynthesizeRequest(BaseModel):
@@ -124,7 +153,7 @@ async def health():
     return {
         "status": "ok" if "model" in state else "loading",
         "model_id": MODEL_ID,
-        "lora_path": LORA_PATH,
+        "rcb_lora_loaded": bool(state.get("has_rcb_lora", False)),
         "default_voice": DEFAULT_VOICE_PRESET,
         "available_presets": state.get("available_presets", []),
         "device": state.get("device", "unknown"),
@@ -132,19 +161,14 @@ async def health():
     }
 
 
-async def _run_synthesis(payload: SynthesizeRequest) -> tuple[bytes, int, int, str]:
+async def _run_synthesis(payload: SynthesizeRequest) -> tuple[bytes, int, int, str, bool]:
     model = state.get("model")
     if model is None:
         raise HTTPException(status_code=503, detail="Model is still loading")
 
-    if payload.lora_path and payload.lora_path != LORA_PATH:
-        logger.warning(
-            "Requested lora_path=%s differs from loaded VOXCPM_LORA_PATH=%s; using loaded weights",
-            payload.lora_path,
-            LORA_PATH,
-        )
-
-    preset_wav, preset_txt, resolved_preset = resolve_preset(payload.voice_preset)
+    preset_wav, preset_txt, resolved_preset, want_rcb_lora = resolve_preset(payload.voice_preset)
+    has_rcb_lora = bool(state.get("has_rcb_lora", False))
+    enable_lora = bool(want_rcb_lora and has_rcb_lora)
 
     ref_wav_path: str | None = None
     prompt_text: str | None = payload.reference_text
@@ -173,10 +197,6 @@ async def _run_synthesis(payload: SynthesizeRequest) -> tuple[bytes, int, int, s
                     )
                 ref_wav_path = str(local_ref)
 
-        # VoxCPM2 official generation modes (openbmb/VoxCPM2):
-        # 1. Ultimate Cloning: reference_wav_path + prompt_wav_path + prompt_text
-        # 2. Controllable Cloning: reference_wav_path + optional (style_prompt) prefix
-        # 3. Voice Design: optional (style_prompt) prefix, no reference audio
         use_ultimate_cloning = bool(ref_wav_path and prompt_text)
         text_input = (
             f"({payload.style_prompt}){payload.text}"
@@ -196,14 +216,25 @@ async def _run_synthesis(payload: SynthesizeRequest) -> tuple[bytes, int, int, s
         elif ref_wav_path:
             generate_kwargs["reference_wav_path"] = ref_wav_path
 
-        wav = model.generate(**generate_kwargs)
+        # Atomic lock guarantees LoRA state never races between actor='rcb' and actor='frost'.
+        async with _gen_lock:
+            if has_rcb_lora:
+                _set_lora_enabled(model, enable_lora)
+            logger.info(
+                "Synthesizing actor=%s lora_enabled=%s ultimate_clone=%s chars=%d",
+                resolved_preset,
+                enable_lora,
+                use_ultimate_cloning,
+                len(payload.text),
+            )
+            wav = await asyncio.to_thread(model.generate, **generate_kwargs)
 
         sample_rate = int(state.get("sample_rate", 48000))
         duration_ms = int((len(wav) / sample_rate) * 1000)
 
         buffer = io.BytesIO()
         sf.write(buffer, wav, sample_rate, format="WAV", subtype="PCM_16")
-        return buffer.getvalue(), sample_rate, duration_ms, resolved_preset
+        return buffer.getvalue(), sample_rate, duration_ms, resolved_preset, enable_lora
     finally:
         if temp_file and temp_file.exists():
             temp_file.unlink(missing_ok=True)
@@ -222,14 +253,16 @@ async def synthesize(
     authorization: str | None = Header(default=None),
 ):
     _check_auth(authorization)
-    wav_bytes, sample_rate, duration_ms, resolved_preset = await _run_synthesis(payload)
+    wav_bytes, sample_rate, duration_ms, resolved_preset, lora_enabled = await _run_synthesis(payload)
     return Response(
         content=wav_bytes,
         media_type="audio/wav",
         headers={
             "X-Sample-Rate": str(sample_rate),
             "X-Duration-Ms": str(duration_ms),
+            "X-Actor": resolved_preset,
             "X-Voice-Preset": resolved_preset,
+            "X-Lora-Enabled": str(lora_enabled).lower(),
         },
     )
 
@@ -240,13 +273,15 @@ async def synthesize_json(
     authorization: str | None = Header(default=None),
 ):
     _check_auth(authorization)
-    wav_bytes, sample_rate, duration_ms, resolved_preset = await _run_synthesis(payload)
+    wav_bytes, sample_rate, duration_ms, resolved_preset, lora_enabled = await _run_synthesis(payload)
     return {
         "audio_base64": base64.b64encode(wav_bytes).decode("ascii"),
         "content_type": "audio/wav",
         "sample_rate": sample_rate,
         "duration_ms": duration_ms,
+        "actor": resolved_preset,
         "voice_preset": resolved_preset,
+        "lora_enabled": lora_enabled,
         "model_id": MODEL_ID,
     }
 

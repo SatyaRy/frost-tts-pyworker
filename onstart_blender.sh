@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export WORKSPACE_DIR="${WORKSPACE_DIR:-/workspace}"
+export WORKER_DIR="${WORKSPACE_DIR}/frost-tts-pyworker"
+export BLENDER_VERSION="${BLENDER_VERSION:-4.3.2}"
+export BLENDER_DIR="${WORKSPACE_DIR}/blender"
+export PYWORKER_REPO="${PYWORKER_REPO:-https://github.com/SatyaRy/frost-tts-pyworker}"
+export SYS_MARKER="${WORKSPACE_DIR}/.blender_sys_v1"
+export PY_MARKER="${WORKSPACE_DIR}/.blender_py_v1"
+export WORKER_LOG="${WORKSPACE_DIR}/blender_serve.log"
+
+mkdir -p "$WORKSPACE_DIR"
+exec > >(tee -a "${WORKSPACE_DIR}/blender_onstart.log") 2>&1
+date -u
+
+# 1. Install minimal headless Blender + ffmpeg system libs ONCE on persistent disk
+if [[ ! -f "$SYS_MARKER" ]]; then
+  echo "==> [Frost Blender] First boot: installing headless OpenGL/X11 + ffmpeg + python3..."
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends \
+    ca-certificates curl git xz-utils ffmpeg python3 python3-pip \
+    libx11-6 libxrender1 libxxf86vm1 libxfixes3 libxi6 libxkbcommon0 \
+    libsm6 libgl1 libglu1-mesa libegl1 libgomp1 >/dev/null
+  touch "$SYS_MARKER"
+else
+  echo "==> [Frost Blender] Cached system libs found — skipping apt!"
+fi
+
+# 2. Download official Blender 4.3 LTS ONCE onto persistent NVMe
+if [[ ! -x "${BLENDER_DIR}/blender" ]]; then
+  echo "==> [Frost Blender] First boot: downloading Blender ${BLENDER_VERSION} LTS..."
+  BLENDER_MAJOR="${BLENDER_VERSION%.*}"
+  BLENDER_URL="https://download.blender.org/release/Blender${BLENDER_MAJOR}/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+  mkdir -p "$BLENDER_DIR"
+  curl -fsSL "$BLENDER_URL" | tar -xJ --strip-components=1 -C "$BLENDER_DIR"
+  "${BLENDER_DIR}/blender" --version | head -n 2
+else
+  echo "==> [Frost Blender] Cached Blender found at ${BLENDER_DIR}/blender — skipping download!"
+fi
+
+# 3. Sync lightweight worker scripts (<1s on fast-resume)
+if [[ ! -d "$WORKER_DIR" ]]; then
+  git clone --depth 1 "$PYWORKER_REPO" "$WORKER_DIR"
+else
+  (cd "$WORKER_DIR" && git pull --ff-only) || true
+fi
+
+# 4. Install tiny Python server deps ONCE
+if [[ ! -f "$PY_MARKER" ]]; then
+  echo "==> [Frost Blender] First boot: installing FastAPI + Uvicorn + httpx..."
+  pip3 install -q fastapi "uvicorn[standard]" httpx pydantic
+  touch "$PY_MARKER"
+else
+  echo "==> [Frost Blender] Cached Python deps found — skipping pip!"
+fi
+
+# 5. Launch Blender GPU worker on 0.0.0.0:8100
+echo "==> [Frost Blender] Starting serve_blender.py on 0.0.0.0:8100..."
+pkill -f "serve_blender.py" || true
+export BLENDER_BIN="${BLENDER_DIR}/blender"
+export HOST="0.0.0.0"
+export PORT="8100"
+
+nohup python3 "${WORKER_DIR}/serve_blender.py" >> "$WORKER_LOG" 2>&1 &
+echo "==> [Frost Blender] Worker launched (PID=$!), logging to ${WORKER_LOG}"

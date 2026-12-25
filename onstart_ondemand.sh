@@ -27,14 +27,18 @@ else
   (cd "$SERVER_DIR" && git pull --ff-only) || true
 fi
 
-# 2. Install Python dependencies ONCE per persistent container disk
+# 2. Install Python dependencies ONCE per persistent container disk (use uv for ~5x faster cold boot)
 if [[ ! -f "$DEPS_MARKER" ]]; then
   echo "==> [Frost FastBoot] First boot: installing VoxCPM2 + FastAPI dependencies..."
-  PIP_FLAGS=""
-  if [[ -z "${VIRTUAL_ENV:-}" ]]; then
-    PIP_FLAGS="--break-system-packages"
+  if command -v uv >/dev/null 2>&1; then
+    uv pip install --python "$(which python3)" voxcpm fastapi "uvicorn[standard]" httpx soundfile pydantic huggingface_hub
+  else
+    PIP_FLAGS=""
+    if [[ -z "${VIRTUAL_ENV:-}" ]]; then
+      PIP_FLAGS="--break-system-packages"
+    fi
+    pip install -q $PIP_FLAGS voxcpm fastapi "uvicorn[standard]" httpx soundfile pydantic huggingface_hub
   fi
-  pip install -q $PIP_FLAGS voxcpm fastapi "uvicorn[standard]" httpx soundfile pydantic huggingface_hub
   touch "$DEPS_MARKER"
 else
   echo "==> [Frost FastBoot] Cached dependencies found (${DEPS_MARKER}) — skipping pip install!"
@@ -43,7 +47,7 @@ fi
 # 3. Pre-download VoxCPM2-Khmer weights ONCE onto local NVMe disk for ~6s fast-resume loads
 if [[ ! -f "${MODEL_DIR}/model.safetensors" ]]; then
   echo "==> [Frost FastBoot] First boot: caching ${VOXCPM_MODEL_ID:-ravuthz/VoxCPM2-khmer} to ${MODEL_DIR}..."
-  python3 -c "from huggingface_hub import snapshot_download; snapshot_download('${VOXCPM_MODEL_ID:-ravuthz/VoxCPM2-khmer}', local_dir='${MODEL_DIR}')"
+  HF_XET_HIGH_PERFORMANCE=1 python3 -c "from huggingface_hub import snapshot_download; snapshot_download('${VOXCPM_MODEL_ID:-ravuthz/VoxCPM2-khmer}', local_dir='${MODEL_DIR}')"
 else
   echo "==> [Frost FastBoot] Cached NVMe weights found (${MODEL_DIR}) — skipping HuggingFace download!"
 fi

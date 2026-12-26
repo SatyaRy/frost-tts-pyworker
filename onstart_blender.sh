@@ -53,10 +53,11 @@ else
   (cd "$WORKER_DIR" && git pull --ff-only) || true
 fi
 
-# 4. Install lightweight Python server deps ONCE
+# 4. Install lightweight Python server deps ONCE (PEP 668 safe on Ubuntu 24.04)
 if [[ ! -f "$PY_MARKER" ]]; then
   echo "==> [Frost Blender ${BLENDER_VERSION}] Installing FastAPI + Uvicorn + httpx..."
-  pip3 install -q fastapi "uvicorn[standard]" httpx pydantic
+  pip3 install -q --break-system-packages fastapi "uvicorn[standard]" httpx pydantic 2>/dev/null || \
+    pip3 install -q fastapi "uvicorn[standard]" httpx pydantic
   touch "$PY_MARKER"
 else
   echo "==> [Frost Blender ${BLENDER_VERSION}] Cached Python deps found — skipping pip!"

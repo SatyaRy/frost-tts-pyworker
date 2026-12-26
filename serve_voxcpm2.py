@@ -17,7 +17,9 @@ import io
 import json
 import logging
 import os
+import re
 import tempfile
+import unicodedata
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -81,6 +83,37 @@ MOOD_STYLE_PRESETS: dict[str, str] = {
     "serious": "serious, confident, deep steady voice, firm authoritative delivery",
     "sarcastic": "sarcastic, playful teasing tone, dry expressive pitch swings",
 }
+
+
+_KHMER_SCRIPT_RE = re.compile(r"[\u1780-\u17FF]")
+_MULTI_SPACE_RE = re.compile(r"[ \t]+")
+_SPACE_BEFORE_KHMER_PUNCT_RE = re.compile(r"\s+([។៕៖])")
+_SENTENCE_END_CHARS = ("។", "៕", ".", "!", "?", "。", "！", "？")
+
+
+def _normalize_text(text: str) -> str:
+    cleaned = unicodedata.normalize("NFC", text)
+    cleaned = cleaned.replace("\r\n", "\n").replace("\n", " ")
+    cleaned = _SPACE_BEFORE_KHMER_PUNCT_RE.sub(r"\1", cleaned)
+    cleaned = _MULTI_SPACE_RE.sub(" ", cleaned)
+    return cleaned.strip()
+
+
+def _format_prompt_text(prompt_text: str | None) -> str | None:
+    """Normalize prompt_text for VoxCPM2 continuation (`prompt_text + target_text`).
+
+    VoxCPM2 concatenates `prompt_text` and `target_text` directly with no separator.
+    Guaranteeing NFC Unicode, terminal punctuation (`។` for Khmer), and a single
+    trailing space prevents prompt-to-target syllable fusion and continuation bleed.
+    """
+    if not prompt_text:
+        return None
+    cleaned = _normalize_text(prompt_text)
+    if not cleaned:
+        return None
+    if not cleaned.endswith(_SENTENCE_END_CHARS):
+        cleaned += "។" if _KHMER_SCRIPT_RE.search(cleaned) else "."
+    return f"{cleaned} "
 
 
 def _resolve_style_prompt(style_prompt: str | None, mood: str | None) -> str | None:
@@ -278,19 +311,24 @@ async def _run_synthesis(payload: SynthesizeRequest) -> tuple[bytes, int, int, s
                 ref_wav_path = str(local_ref)
 
         resolved_style = _resolve_style_prompt(payload.style_prompt, payload.mood)
+        clean_target_text = _normalize_text(payload.text)
+        formatted_prompt_text = _format_prompt_text(prompt_text)
+
         # For mood-trained LoRA actors (rcb) or explicit mood overrides, use Controllable Voice Cloning
         # (reference_wav_path ONLY + parenthetical style prompt) so emotion/acting is never overridden
         # by flat audio continuation. Keep Ultimate Cloning for default narrator (frost).
         use_controllable_mood = bool(enable_lora or payload.mood)
-        use_ultimate_cloning = bool(ref_wav_path and prompt_text and not use_controllable_mood)
+        use_ultimate_cloning = bool(
+            ref_wav_path and formatted_prompt_text and not use_controllable_mood
+        )
 
         effective_style = resolved_style or (
             MOOD_STYLE_PRESETS["neutral"] if enable_lora else None
         )
         text_input = (
-            f"({effective_style}){payload.text}"
+            f"({effective_style}){clean_target_text}"
             if effective_style and not use_ultimate_cloning
-            else payload.text
+            else clean_target_text
         )
 
         generate_kwargs: dict[str, object] = {
@@ -301,7 +339,7 @@ async def _run_synthesis(payload: SynthesizeRequest) -> tuple[bytes, int, int, s
         if use_ultimate_cloning:
             generate_kwargs["reference_wav_path"] = ref_wav_path
             generate_kwargs["prompt_wav_path"] = ref_wav_path
-            generate_kwargs["prompt_text"] = prompt_text
+            generate_kwargs["prompt_text"] = formatted_prompt_text
         elif ref_wav_path:
             generate_kwargs["reference_wav_path"] = ref_wav_path
 

@@ -47,13 +47,64 @@ def configure_engine(scene: bpy.types.Scene, engine_req: str, cfg: dict) -> str:
         if hasattr(eevee, "taa_render_samples"):
             eevee.taa_render_samples = samples
         is_fast_2d = preset in ("2d", "2d-shorts", "preview")
+        is_25d = preset in ("2.5d", "2.5d-shorts")
         if hasattr(eevee, "use_raytracing"):
             eevee.use_raytracing = not is_fast_2d
-        if hasattr(eevee, "use_volumetric_shadows") and is_fast_2d:
+        if hasattr(eevee, "use_volumetric_shadows") and (is_fast_2d or is_25d):
             eevee.use_volumetric_shadows = False
+
+        if is_25d:
+            # High-speed realistic 2.5D lighting: 1:2 resolution denoised raytracing,
+            # crisp 0.75x soft shadows, fast volumetric slicing, and AgX tone mapping.
+            if hasattr(eevee, "ray_tracing_method"):
+                try:
+                    eevee.ray_tracing_method = "SCREEN"
+                except Exception:
+                    pass
+            rt_opts = getattr(eevee, "ray_tracing_options", None)
+            if rt_opts is not None:
+                for attr, val in (
+                    ("resolution_scale", "2"),
+                    ("use_denoise", True),
+                    ("denoise_spatial", True),
+                    ("denoise_temporal", True),
+                    ("denoise_bilateral", True),
+                ):
+                    if hasattr(rt_opts, attr):
+                        try:
+                            setattr(rt_opts, attr, val)
+                        except Exception:
+                            pass
+            if hasattr(eevee, "shadow_resolution_scale"):
+                try:
+                    eevee.shadow_resolution_scale = 0.75
+                except Exception:
+                    pass
+            if hasattr(eevee, "volumetric_tile_size"):
+                try:
+                    eevee.volumetric_tile_size = "8"
+                except Exception:
+                    pass
+            if hasattr(eevee, "volumetric_samples"):
+                try:
+                    eevee.volumetric_samples = min(int(eevee.volumetric_samples), 32)
+                except Exception:
+                    pass
+            try:
+                if scene.view_settings.view_transform in ("Standard", "Filmic"):
+                    scene.view_settings.view_transform = "AgX"
+                if scene.view_settings.view_transform == "AgX" and scene.view_settings.look in (
+                    "",
+                    "None",
+                ):
+                    scene.view_settings.look = "AgX - Medium High Contrast"
+            except Exception:
+                pass
+
         if hasattr(scene.render, "use_persistent_data"):
             scene.render.use_persistent_data = True
-        return f"{engine} (GPU EGL)"
+        mode_tag = "GPU EGL 2.5D-RT" if is_25d else "GPU EGL"
+        return f"{engine} ({mode_tag})"
 
     prefs = bpy.context.preferences.addons["cycles"].preferences
     chosen_backend = "CPU"
@@ -80,6 +131,10 @@ def configure_engine(scene: bpy.types.Scene, engine_req: str, cfg: dict) -> str:
     cycles.use_adaptive_sampling = True
     cycles.adaptive_threshold = float(cfg.get("adaptive_threshold", 0.025))
     cycles.adaptive_min_samples = max(4, min(16, samples // 2))
+    if hasattr(cycles, "use_light_tree"):
+        cycles.use_light_tree = True
+    if hasattr(cycles, "sample_clamp_indirect") and float(cycles.sample_clamp_indirect) == 0.0:
+        cycles.sample_clamp_indirect = 10.0
 
     cycles.use_denoising = True
     cycles.denoiser = "OPENIMAGEDENOISE"

@@ -1,0 +1,36 @@
+FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
+
+LABEL org.opencontainers.image.source="https://github.com/SatyaRy/frost-tts-pyworker" \
+      org.opencontainers.image.description="Prebuilt Blender 5.3.1 headless GPU (EEVEE EGL / Cycles OptiX + NVENC) render worker for Frost Studio on Vast.ai"
+
+ARG BLENDER_VERSION=5.3.1
+ENV DEBIAN_FRONTEND=noninteractive \
+    BLENDER_VERSION=${BLENDER_VERSION} \
+    BLENDER_BIN=/opt/blender/blender \
+    NVIDIA_DRIVER_CAPABILITIES=all \
+    HOST=0.0.0.0 \
+    PORT=8100
+
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends \
+      ca-certificates curl git xz-utils ffmpeg python3 python3-pip \
+      libx11-6 libxrender1 libxxf86vm1 libxfixes3 libxi6 libxkbcommon0 \
+      libsm6 libgl1 libgl1-mesa-dri libglu1-mesa libegl1 libvulkan1 libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN BLENDER_MAJOR="${BLENDER_VERSION%.*}" \
+    && mkdir -p /opt/blender \
+    && curl -fsSL "https://download.blender.org/release/Blender${BLENDER_MAJOR}/blender-${BLENDER_VERSION}-linux-x64.tar.xz" \
+      | tar -xJ --strip-components=1 -C /opt/blender \
+    && /opt/blender/blender --version
+
+RUN pip3 install --no-cache-dir --break-system-packages \
+      fastapi "uvicorn[standard]" httpx pydantic
+
+WORKDIR /opt/frost-tts-pyworker
+COPY serve_blender.py blender_render_hook.py onstart_blender.sh /opt/frost-tts-pyworker/
+RUN chmod +x /opt/frost-tts-pyworker/onstart_blender.sh \
+    && touch /.frost_image_ready
+
+EXPOSE 8100
+CMD ["python3", "/opt/frost-tts-pyworker/serve_blender.py"]

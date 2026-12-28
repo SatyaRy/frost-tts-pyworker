@@ -58,6 +58,19 @@ def detect_gpu_name() -> str:
         return "CPU"
 
 
+def detect_gpu_count() -> int:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            timeout=5,
+            text=True,
+        ).strip()
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        return max(1, len(lines))
+    except Exception:
+        return 1
+
+
 def detect_gpu_vram_gb() -> int:
     try:
         out = subprocess.check_output(
@@ -104,27 +117,63 @@ def has_nvenc() -> bool:
 
 
 GPU_NAME = detect_gpu_name()
+GPU_COUNT = detect_gpu_count()
 GPU_VRAM_GB = detect_gpu_vram_gb()
 CPU_COUNT = os.cpu_count() or 4
 BLENDER_VERSION = detect_blender_version()
 NVENC_AVAILABLE = has_nvenc()
+SHM_ROOT = Path("/dev/shm/frost_blender_frames")
+MIN_SHM_FREE_BYTES = 4 * 1024 * 1024 * 1024  # 4 GB minimum free RAM disk
+
+
+def choose_frames_dir(work_dir: Path, job_id: str) -> Path:
+    """Use /dev/shm RAM disk for intermediate frames when >=4 GB is free to avoid
+    NVMe/overlayfs I/O contention across parallel Blender workers + FFmpeg."""
+    if os.getenv("BLENDER_DISABLE_RAMDISK", "").lower() not in ("1", "true", "yes"):
+        try:
+            shm = Path("/dev/shm")
+            if shm.is_dir() and os.access(shm, os.W_OK):
+                free_bytes = shutil.disk_usage(shm).free
+                if free_bytes >= MIN_SHM_FREE_BYTES:
+                    d = SHM_ROOT / job_id
+                    d.mkdir(parents=True, exist_ok=True)
+                    return d
+        except Exception:
+            pass
+    d = work_dir / "frames"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def has_ramdisk() -> bool:
+    try:
+        shm = Path("/dev/shm")
+        return shm.is_dir() and os.access(shm, os.W_OK) and shutil.disk_usage(shm).free >= MIN_SHM_FREE_BYTES
+    except Exception:
+        return False
 
 
 def choose_parallel_workers(engine: str, output_format: str, total_frames: int) -> int:
     """Adaptive worker scaling: zero startup contention on short renders,
-    up to 4x parallel single-GPU throughput on long 2-3 min animations."""
+    up to 4x parallel per GPU on long 2-3 min animations, scaling linearly across multi-GPU hosts."""
     if output_format in ("png", "contact-sheet") or total_frames < 60:
+        if output_format == "mp4" and GPU_COUNT > 1 and total_frames >= GPU_COUNT * 4:
+            return min(GPU_COUNT, total_frames)
         return 1
     override = os.getenv("BLENDER_PARALLEL_WORKERS", "").strip()
     if override.isdigit() and int(override) >= 1:
         return min(int(override), total_frames)
 
     eng = engine.strip().upper()
+    by_cpu = max(1, CPU_COUNT // 2)
     if eng in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT", "EEVEE"):
-        by_vram = max(1, GPU_VRAM_GB // 2)
-        by_cpu = max(1, CPU_COUNT // 2)
-        cap = 2 if total_frames < 200 else 4
-        return min(cap, by_vram, by_cpu)
+        by_vram = max(1, GPU_VRAM_GB // 2) * GPU_COUNT
+        cap = (2 if total_frames < 200 else 4) * GPU_COUNT
+        return min(cap, by_vram, by_cpu, total_frames)
+
+    if GPU_COUNT > 1:
+        per_gpu = 2 if (GPU_VRAM_GB >= 16 and total_frames >= 40 * GPU_COUNT) else 1
+        return min(GPU_COUNT * per_gpu, by_cpu, total_frames)
 
     if GPU_VRAM_GB >= 16 and total_frames >= 40:
         return 2
@@ -241,6 +290,7 @@ class RenderJobPayload(BaseModel):
     crf: int = Field(default=19, ge=10, le=35)
     audio_url: str | None = None
     blend_entry_file: str | None = None
+    output_put_url: str | None = None
 
 
 async def _download_url_to_file(url: str, dest: Path) -> None:
@@ -250,6 +300,24 @@ async def _download_url_to_file(url: str, dest: Path) -> None:
             with dest.open("wb") as fh:
                 async for chunk in resp.aiter_bytes(chunk_size=262144):
                     fh.write(chunk)
+
+
+async def _upload_file_to_url(src: Path, url: str, content_type: str) -> None:
+    async def _file_chunks():
+        with src.open("rb") as fh:
+            while True:
+                chunk = fh.read(262144)
+                if not chunk:
+                    break
+                yield chunk
+
+    headers = {
+        "Content-Type": content_type,
+        "Content-Length": str(src.stat().st_size),
+    }
+    async with httpx.AsyncClient(timeout=300.0, follow_redirects=True) as client:
+        resp = await client.put(url, content=_file_chunks(), headers=headers)
+        resp.raise_for_status()
 
 
 def _find_blend_file(directory: Path, preferred: str | None = None) -> Path | None:
@@ -409,6 +477,10 @@ async def _run_blender_pass(
 
         env = os.environ.copy()
         env["FROST_RENDER_CONFIG_JSON"] = json.dumps(hook_cfg)
+        if GPU_COUNT > 1:
+            gpu_idx = str(idx % GPU_COUNT)
+            env["CUDA_VISIBLE_DEVICES"] = gpu_idx
+            env["__EGL_DEVICE_ID"] = gpu_idx
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -487,6 +559,7 @@ async def _execute_render(
     blend_file: Path | None,
     script_file: Path | None,
     audio_url: str | None,
+    output_put_url: str | None = None,
 ) -> None:
     async with render_semaphore:
         if job.cancelled:
@@ -496,8 +569,7 @@ async def _execute_render(
 
         job.status = "rendering"
         job.started_at = time.monotonic()
-        frames_dir = work_dir / "frames"
-        frames_dir.mkdir(parents=True, exist_ok=True)
+        frames_dir = choose_frames_dir(work_dir, job.job_id)
         output_format = str(cfg["output_format"]).lower()
         is_png_out = output_format in ("png", "contact-sheet")
         output_file = work_dir / ("output.png" if is_png_out else "output.mp4")
@@ -605,6 +677,14 @@ async def _execute_render(
             if not output_file.is_file():
                 raise RuntimeError("Render completed but output file was not created")
 
+            if output_put_url:
+                logger.info(
+                    "Render job %s uploading output (%d bytes) directly to presigned URL...",
+                    job.job_id,
+                    output_file.stat().st_size,
+                )
+                await _upload_file_to_url(output_file, output_put_url, job.content_type)
+
             job.output_path = output_file
             job.output_bytes = output_file.stat().st_size
             job.status = "completed"
@@ -639,6 +719,7 @@ async def _execute_render(
             shutil.rmtree(frames_dir, ignore_errors=True)
             logger.error("Render job %s ended (%s): %s", job.job_id, job.status, job.error)
         finally:
+            shutil.rmtree(frames_dir, ignore_errors=True)
             _cleanup_old_jobs()
 
 
@@ -649,7 +730,10 @@ async def health():
         "status": "ok" if Path(BLENDER_BIN).is_file() else "loading",
         "blender_version": BLENDER_VERSION,
         "device": GPU_NAME,
+        "gpu_count": GPU_COUNT,
         "vram_gb": GPU_VRAM_GB,
+        "cpu_count": CPU_COUNT,
+        "ramdisk_frames": has_ramdisk(),
         "nvenc": NVENC_AVAILABLE,
         "active_jobs": active,
     }
@@ -718,9 +802,19 @@ async def create_job(
     )
     jobs[job_id] = job
 
-    cfg = payload.model_dump(exclude={"script", "script_url", "blend_url", "audio_url"})
+    cfg = payload.model_dump(
+        exclude={"script", "script_url", "blend_url", "audio_url", "output_put_url"}
+    )
     asyncio.create_task(
-        _execute_render(job, cfg, work_dir, blend_file, script_file, payload.audio_url)
+        _execute_render(
+            job,
+            cfg,
+            work_dir,
+            blend_file,
+            script_file,
+            payload.audio_url,
+            payload.output_put_url,
+        )
     )
     return {"job_id": job_id, "status": job.status, "gpu_name": GPU_NAME}
 
@@ -748,6 +842,7 @@ async def upload_and_render(
     crf: int = Query(default=19),
     audio_url: str | None = Query(default=None),
     blend_entry_file: str | None = Query(default=None),
+    output_put_url: str | None = Query(default=None),
     authorization: str | None = Header(default=None),
 ):
     _check_auth(authorization)
@@ -826,7 +921,15 @@ async def upload_and_render(
         "crf": crf,
     }
     asyncio.create_task(
-        _execute_render(job, cfg, work_dir, blend_file, script_file, audio_url)
+        _execute_render(
+            job,
+            cfg,
+            work_dir,
+            blend_file,
+            script_file,
+            audio_url,
+            output_put_url,
+        )
     )
     return {"job_id": job_id, "status": job.status, "gpu_name": GPU_NAME}
 

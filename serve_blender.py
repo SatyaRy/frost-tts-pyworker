@@ -297,6 +297,9 @@ class AudioMixOptions(BaseModel):
 class MixAudioPayload(BaseModel):
     audio_tracks: list[AudioTrackSpec] = Field(default_factory=list)
     audio_mix: AudioMixOptions = Field(default_factory=AudioMixOptions)
+    subtitle_url: str | None = None
+    subtitle_bundle_path: str | None = None
+    burn_subtitles: bool = False
     output_put_url: str | None = None
 
 
@@ -324,6 +327,9 @@ class RenderJobPayload(BaseModel):
     audio_url: str | None = None
     audio_tracks: list[AudioTrackSpec] | None = None
     audio_mix: AudioMixOptions | None = None
+    subtitle_url: str | None = None
+    subtitle_bundle_path: str | None = None
+    burn_subtitles: bool = False
     blend_entry_file: str | None = None
     output_put_url: str | None = None
 
@@ -537,6 +543,27 @@ def _build_audio_filtergraph(
     return input_args, ";".join(filter_parts), "[aout]"
 
 
+def _escape_ffmpeg_subtitle_path(path: Path) -> str:
+    s = str(path.resolve())
+    return s.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+
+
+async def _prepare_subtitle_file(
+    subtitle_url: str | None,
+    subtitle_bundle_path: str | None,
+    work_dir: Path,
+    bundle_dir: Path | None,
+) -> tuple[Path | None, Path | None]:
+    if subtitle_bundle_path:
+        return _resolve_bundle_file(bundle_dir, subtitle_bundle_path), None
+    if subtitle_url:
+        ext = Path(subtitle_url.split("?")[0]).suffix or ".srt"
+        dest = work_dir / f"subtitles_{uuid.uuid4().hex[:8]}{ext}"
+        await _download_url_to_file(subtitle_url, dest)
+        return dest, dest
+    return None, None
+
+
 async def _mix_audio_onto_mp4(
     input_mp4: Path,
     output_mp4: Path,
@@ -544,40 +571,74 @@ async def _mix_audio_onto_mp4(
     mix: AudioMixOptions,
     fps: int,
     fallback_duration: float,
+    subtitle_path: Path | None = None,
+    burn_subtitles: bool = False,
+    crf: int = 19,
 ) -> None:
     video_duration = await _probe_media_duration(input_mp4) or fallback_duration
-    audio_inputs, filter_complex, audio_out_label = _build_audio_filtergraph(
-        resolved_tracks=resolved_tracks,
-        mix=mix,
-        fps=fps,
-        video_duration=video_duration,
-        input_start_index=1,
-    )
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-        "-i",
-        str(input_mp4),
-        *audio_inputs,
-        "-filter_complex",
-        filter_complex,
-        "-map",
-        "0:v:0",
-        "-map",
-        audio_out_label,
-        "-c:v",
-        "copy",
-        "-c:a",
-        "aac",
-        "-b:a",
-        mix.audio_bitrate,
-    ]
-    if mix.duration_mode == "shortest":
-        cmd += ["-shortest"]
-    cmd += ["-movflags", "+faststart", str(output_mp4)]
+    has_audio_mix = len(resolved_tracks) > 0
+    has_soft_sub = bool(subtitle_path and subtitle_path.is_file() and not burn_subtitles)
+    has_burn_sub = bool(subtitle_path and subtitle_path.is_file() and burn_subtitles)
 
+    def _build_cmd(use_nvenc: bool) -> list[str]:
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(input_mp4)]
+        next_idx = 1
+        filter_complex: str | None = None
+        audio_out_label: str | None = None
+
+        if has_audio_mix:
+            audio_inputs, filter_complex, audio_out_label = _build_audio_filtergraph(
+                resolved_tracks=resolved_tracks,
+                mix=mix,
+                fps=fps,
+                video_duration=video_duration,
+                input_start_index=next_idx,
+            )
+            cmd += audio_inputs
+            next_idx += len(resolved_tracks)
+
+        sub_idx: int | None = None
+        if has_soft_sub and subtitle_path:
+            cmd += ["-i", str(subtitle_path)]
+            sub_idx = next_idx
+            next_idx += 1
+
+        if filter_complex:
+            cmd += ["-filter_complex", filter_complex]
+
+        if has_burn_sub and subtitle_path:
+            cmd += ["-vf", f"subtitles='{_escape_ffmpeg_subtitle_path(subtitle_path)}'"]
+
+        cmd += ["-map", "0:v:0"]
+        if audio_out_label:
+            cmd += ["-map", audio_out_label]
+        else:
+            cmd += ["-map", "0:a?"]
+        if sub_idx is not None:
+            cmd += ["-map", f"{sub_idx}:0"]
+
+        if has_burn_sub:
+            if use_nvenc:
+                cmd += ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", str(crf), "-pix_fmt", "yuv420p"]
+            else:
+                cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-pix_fmt", "yuv420p"]
+        else:
+            cmd += ["-c:v", "copy"]
+
+        if has_audio_mix:
+            cmd += ["-c:a", "aac", "-b:a", mix.audio_bitrate]
+            if mix.duration_mode == "shortest":
+                cmd += ["-shortest"]
+        else:
+            cmd += ["-c:a", "copy"]
+
+        if sub_idx is not None:
+            cmd += ["-c:s", "mov_text"]
+
+        cmd += ["-movflags", "+faststart", str(output_mp4)]
+        return cmd
+
+    cmd = _build_cmd(NVENC_AVAILABLE)
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -585,7 +646,18 @@ async def _mix_audio_onto_mp4(
     )
     _, stderr = await proc.communicate()
     if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg audio mix failed: {stderr.decode('utf-8', 'ignore')[:500]}")
+        if has_burn_sub and NVENC_AVAILABLE:
+            fb_cmd = _build_cmd(False)
+            fb = await asyncio.create_subprocess_exec(
+                *fb_cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, fb_err = await fb.communicate()
+            if fb.returncode == 0:
+                return
+            raise RuntimeError(f"ffmpeg audio/subtitle mix failed: {fb_err.decode('utf-8', 'ignore')[:500]}")
+        raise RuntimeError(f"ffmpeg audio/subtitle mix failed: {stderr.decode('utf-8', 'ignore')[:500]}")
 
 
 async def _stitch_contact_sheet(frames_dir: Path, count: int, output_png: Path) -> None:
@@ -626,11 +698,15 @@ async def _encode_mp4(
     resolved_tracks: list[tuple[Path, AudioTrackSpec]] | None = None,
     audio_mix: AudioMixOptions | None = None,
     total_frames: int = 1,
+    subtitle_path: Path | None = None,
+    burn_subtitles: bool = False,
 ) -> None:
     ext = "jpg" if any(frames_dir.glob("*.jpg")) else "png"
     input_pattern = str(frames_dir / f"frame_%06d.{ext}")
     mix = audio_mix or AudioMixOptions()
     video_duration = total_frames / max(1, fps)
+    has_soft_sub = bool(subtitle_path and subtitle_path.is_file() and not burn_subtitles)
+    has_burn_sub = bool(subtitle_path and subtitle_path.is_file() and burn_subtitles)
 
     def _build_cmd(use_nvenc: bool) -> list[str]:
         cmd = [
@@ -645,18 +721,43 @@ async def _encode_mp4(
             "-i",
             input_pattern,
         ]
+        next_idx = 1
+        filter_complex: str | None = None
+        audio_map: str | None = None
+
         if resolved_tracks:
             audio_inputs, filter_complex, audio_out_label = _build_audio_filtergraph(
                 resolved_tracks=resolved_tracks,
                 mix=mix,
                 fps=fps,
                 video_duration=video_duration,
-                input_start_index=1,
+                input_start_index=next_idx,
             )
             cmd += audio_inputs
-            cmd += ["-filter_complex", filter_complex, "-map", "0:v:0", "-map", audio_out_label]
+            next_idx += len(resolved_tracks)
+            audio_map = audio_out_label
         elif audio_path and audio_path.is_file():
             cmd += ["-i", str(audio_path)]
+            audio_map = f"{next_idx}:a:0"
+            next_idx += 1
+
+        sub_idx: int | None = None
+        if has_soft_sub and subtitle_path:
+            cmd += ["-i", str(subtitle_path)]
+            sub_idx = next_idx
+            next_idx += 1
+
+        if filter_complex:
+            cmd += ["-filter_complex", filter_complex]
+
+        if has_burn_sub and subtitle_path:
+            cmd += ["-vf", f"subtitles='{_escape_ffmpeg_subtitle_path(subtitle_path)}'"]
+
+        cmd += ["-map", "0:v:0"]
+        if audio_map:
+            cmd += ["-map", audio_map]
+        if sub_idx is not None:
+            cmd += ["-map", f"{sub_idx}:0"]
 
         if use_nvenc:
             cmd += ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", str(crf), "-pix_fmt", "yuv420p"]
@@ -669,6 +770,9 @@ async def _encode_mp4(
                 cmd += ["-shortest"]
         elif audio_path and audio_path.is_file():
             cmd += ["-c:a", "aac", "-b:a", mix.audio_bitrate, "-shortest"]
+
+        if sub_idx is not None:
+            cmd += ["-c:s", "mov_text"]
 
         cmd += ["-movflags", "+faststart", str(output_mp4)]
         return cmd
@@ -819,6 +923,9 @@ async def _execute_render(
     audio_tracks: list[AudioTrackSpec] | None = None,
     audio_mix: AudioMixOptions | None = None,
     bundle_dir: Path | None = None,
+    subtitle_url: str | None = None,
+    subtitle_bundle_path: str | None = None,
+    burn_subtitles: bool = False,
 ) -> None:
     async with render_semaphore:
         if job.cancelled:
@@ -919,6 +1026,8 @@ async def _execute_render(
                 audio_path: Path | None = None
                 resolved_tracks: list[tuple[Path, AudioTrackSpec]] | None = None
                 temp_audio_dirs: list[Path] = []
+                subtitle_path: Path | None = None
+                temp_sub_file: Path | None = None
                 try:
                     if audio_tracks:
                         resolved_tracks, temp_audio_dirs = await _prepare_audio_tracks(
@@ -930,6 +1039,13 @@ async def _execute_render(
                         audio_path = work_dir / "audio_input.bin"
                         await _download_url_to_file(audio_url, audio_path)
 
+                    subtitle_path, temp_sub_file = await _prepare_subtitle_file(
+                        subtitle_url=subtitle_url,
+                        subtitle_bundle_path=subtitle_bundle_path,
+                        work_dir=work_dir,
+                        bundle_dir=bundle_dir,
+                    )
+
                     await _encode_mp4(
                         frames_dir=frames_dir,
                         frame_start=frame_start,
@@ -940,11 +1056,15 @@ async def _execute_render(
                         resolved_tracks=resolved_tracks,
                         audio_mix=audio_mix,
                         total_frames=total_frames,
+                        subtitle_path=subtitle_path,
+                        burn_subtitles=burn_subtitles,
                     )
                 finally:
                     shutil.rmtree(frames_dir, ignore_errors=True)
                     if audio_path and audio_path.exists():
                         audio_path.unlink(missing_ok=True)
+                    if temp_sub_file and temp_sub_file.exists():
+                        temp_sub_file.unlink(missing_ok=True)
                     for tmp_dir in temp_audio_dirs:
                         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -1088,6 +1208,9 @@ async def create_job(
             "audio_url",
             "audio_tracks",
             "audio_mix",
+            "subtitle_url",
+            "subtitle_bundle_path",
+            "burn_subtitles",
             "output_put_url",
         }
     )
@@ -1103,6 +1226,9 @@ async def create_job(
             payload.audio_tracks,
             payload.audio_mix,
             bundle_dir,
+            payload.subtitle_url,
+            payload.subtitle_bundle_path,
+            payload.burn_subtitles,
         )
     )
     return {"job_id": job_id, "status": job.status, "gpu_name": GPU_NAME}
@@ -1155,6 +1281,9 @@ async def upload_and_render(
     audio_url: str | None = Query(default=None),
     audio_tracks: str | None = Query(default=None),
     audio_mix: str | None = Query(default=None),
+    subtitle_url: str | None = Query(default=None),
+    subtitle_bundle_path: str | None = Query(default=None),
+    burn_subtitles: bool = Query(default=False),
     blend_entry_file: str | None = Query(default=None),
     output_put_url: str | None = Query(default=None),
     authorization: str | None = Header(default=None),
@@ -1254,6 +1383,9 @@ async def upload_and_render(
             parsed_tracks,
             parsed_mix,
             bundle_dir,
+            subtitle_url,
+            subtitle_bundle_path,
+            burn_subtitles,
         )
     )
     return {"job_id": job_id, "status": job.status, "gpu_name": GPU_NAME}
@@ -1265,9 +1397,15 @@ async def _run_post_mix(
     mix: AudioMixOptions,
     bundle_dir: Path | None,
     output_put_url: str | None,
+    subtitle_url: str | None = None,
+    subtitle_bundle_path: str | None = None,
+    burn_subtitles: bool = False,
 ) -> dict[str, object]:
-    if not tracks:
-        raise HTTPException(status_code=400, detail="Provide at least one audio track to mix")
+    if not tracks and not subtitle_url and not subtitle_bundle_path:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide at least one audio track or subtitle file to mix",
+        )
     if job.status != "completed" or not job.output_path or not job.output_path.is_file():
         raise HTTPException(
             status_code=409,
@@ -1283,10 +1421,19 @@ async def _run_post_mix(
 
     started = time.monotonic()
     temp_dirs: list[Path] = []
+    temp_sub_file: Path | None = None
     mixed_tmp = job.work_dir / f"output_mixed_{uuid.uuid4().hex[:8]}.mp4"
     try:
-        resolved_tracks, temp_dirs = await _prepare_audio_tracks(
-            tracks=tracks,
+        resolved_tracks: list[tuple[Path, AudioTrackSpec]] = []
+        if tracks:
+            resolved_tracks, temp_dirs = await _prepare_audio_tracks(
+                tracks=tracks,
+                work_dir=job.work_dir,
+                bundle_dir=bundle_dir or job.bundle_dir,
+            )
+        subtitle_path, temp_sub_file = await _prepare_subtitle_file(
+            subtitle_url=subtitle_url,
+            subtitle_bundle_path=subtitle_bundle_path,
             work_dir=job.work_dir,
             bundle_dir=bundle_dir or job.bundle_dir,
         )
@@ -1298,6 +1445,8 @@ async def _run_post_mix(
             mix=mix,
             fps=job.fps,
             fallback_duration=fallback_dur,
+            subtitle_path=subtitle_path,
+            burn_subtitles=burn_subtitles,
         )
         mixed_tmp.replace(job.output_path)
         job.output_bytes = job.output_path.stat().st_size
@@ -1305,10 +1454,11 @@ async def _run_post_mix(
             await _upload_file_to_url(job.output_path, output_put_url, job.content_type)
         mix_ms = int((time.monotonic() - started) * 1000)
         logger.info(
-            "Post-render audio mix for job %s completed in %dms (%d tracks, %d bytes)",
+            "Post-render audio/subtitle mix for job %s completed in %dms (%d tracks, sub=%s, %d bytes)",
             job.job_id,
             mix_ms,
             len(tracks),
+            bool(subtitle_path),
             job.output_bytes,
         )
         return {
@@ -1325,6 +1475,8 @@ async def _run_post_mix(
             mixed_tmp.unlink(missing_ok=True)
         raise HTTPException(status_code=500, detail=f"Audio mix failed: {exc}") from exc
     finally:
+        if temp_sub_file and temp_sub_file.exists():
+            temp_sub_file.unlink(missing_ok=True)
         for tmp_dir in temp_dirs:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -1345,6 +1497,9 @@ async def mix_job_audio(
         mix=payload.audio_mix,
         bundle_dir=job.bundle_dir,
         output_put_url=payload.output_put_url,
+        subtitle_url=payload.subtitle_url,
+        subtitle_bundle_path=payload.subtitle_bundle_path,
+        burn_subtitles=payload.burn_subtitles,
     )
 
 
@@ -1352,8 +1507,11 @@ async def mix_job_audio(
 async def mix_job_audio_upload(
     job_id: str,
     request: Request,
-    audio_tracks: str = Query(...),
+    audio_tracks: str | None = Query(default=None),
     audio_mix: str | None = Query(default=None),
+    subtitle_url: str | None = Query(default=None),
+    subtitle_bundle_path: str | None = Query(default=None),
+    burn_subtitles: bool = Query(default=False),
     output_put_url: str | None = Query(default=None),
     authorization: str | None = Header(default=None),
 ):
@@ -1365,8 +1523,8 @@ async def mix_job_audio_upload(
         raise HTTPException(status_code=500, detail="Job working directory unavailable")
 
     parsed_tracks, parsed_mix = _parse_audio_query_params(audio_tracks, audio_mix)
-    if not parsed_tracks:
-        raise HTTPException(status_code=400, detail="Provide at least one audio track")
+    if not parsed_tracks and not subtitle_url and not subtitle_bundle_path:
+        raise HTTPException(status_code=400, detail="Provide at least one audio track or subtitle file")
 
     upload_dir = job.work_dir / f"mix_bundle_{uuid.uuid4().hex[:8]}"
     upload_dir.mkdir(parents=True, exist_ok=True)
@@ -1382,10 +1540,13 @@ async def mix_job_audio_upload(
         zip_path.unlink(missing_ok=True)
         return await _run_post_mix(
             job=job,
-            tracks=parsed_tracks,
+            tracks=parsed_tracks or [],
             mix=parsed_mix or AudioMixOptions(),
             bundle_dir=extract_dir,
             output_put_url=output_put_url,
+            subtitle_url=subtitle_url,
+            subtitle_bundle_path=subtitle_bundle_path,
+            burn_subtitles=burn_subtitles,
         )
     except zipfile.BadZipFile as exc:
         raise HTTPException(status_code=400, detail="Uploaded body must be a valid .zip archive") from exc

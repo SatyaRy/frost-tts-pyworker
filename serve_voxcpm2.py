@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
 """FastAPI GPU inference server for VoxCPM2 Khmer TTS (48 kHz studio output).
 
-Supports strictly two clean native Khmer actors (1 model each):
-  - frost -> Base VoxCPM2-khmer + studio frost_mentor vocal anchor (default)
-  - rcb   -> Base VoxCPM2-khmer + studio rcb_ref vocal anchor (initial smooth 1x voice)
+Supports native Khmer storytelling and multi-actor animation voices:
+  - frost  -> Deep, wise narrator (Ultimate Cloning, default)
+  - rcb    -> Smooth conversational actor (RCB Mood LoRA Controllable Cloning)
+  - bopha  -> Young female lead / princess (bright, graceful, clear)
+  - neary  -> Mature expressive female / mother (warm, lively)
+  - dara   -> Young male hero (earnest, energetic)
+  - vireak -> Calm male companion (smooth, grounded young-adult male)
+  - reach  -> Regal mature male / king (deep, commanding, dignified)
+  - kroeun -> Wise elder / grandfather (warm, gravelly mentor)
+  - mean   -> Sly antagonist / advisor (sharp, smug, menacing)
+  - yakkha -> Heavy bass guardian / boss (booming, ominous deep voice)
+  - soth   -> Jovial gruff captain (upbeat, friendly rough-edged male)
 
 Supports both direct HTTP (`POST /v1/tts/synthesize` -> audio/wav) and
 Vast.ai Serverless PyWorker (`POST /v1/tts/synthesize-json` -> JSON with base64 WAV).
@@ -60,10 +69,19 @@ API_KEY = os.getenv("TTS_PROVIDER_API_KEY", "")
 
 VOICE_PRESET_MAP: dict[str, tuple[str, str, bool]] = {
     # slug: (wav_filename, txt_filename, uses_rcb_lora)
-    # frost -> Base VoxCPM2 Ultimate Cloning (deep wise narrator)
-    # rcb   -> VoxCPM2 + RCB Mood LoRA Controllable Cloning (expressive Khmer animation actor)
+    # Core narrator & conversational actors
     "frost": ("frost_mentor.wav", "frost_mentor.txt", False),
     "rcb": ("rcb_ref.wav", "rcb_ref.txt", True),
+    # Animation dialogue cast (Ultimate Cloning by default; Controllable Mood Cloning when `mood` is passed)
+    "bopha": ("bopha.wav", "bopha.txt", False),
+    "neary": ("neary.wav", "neary.txt", False),
+    "dara": ("dara.wav", "dara.txt", False),
+    "vireak": ("vireak.wav", "vireak.txt", False),
+    "reach": ("reach.wav", "reach.txt", False),
+    "kroeun": ("kroeun.wav", "kroeun.txt", False),
+    "mean": ("mean.wav", "mean.txt", False),
+    "yakkha": ("yakkha.wav", "yakkha.txt", False),
+    "soth": ("soth.wav", "soth.txt", False),
 }
 
 MOOD_STYLE_PRESETS: dict[str, str] = {

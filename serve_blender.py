@@ -230,6 +230,8 @@ class JobState:
     error: str | None = None
     python_traceback: str | None = None
     work_dir: Path | None = None
+    bundle_dir: Path | None = None
+    fps: int = 24
     cancelled: bool = False
     active_procs: list[asyncio.subprocess.Process] = field(default_factory=list)
 
@@ -267,6 +269,37 @@ def _kill_procs(procs: list[asyncio.subprocess.Process]) -> None:
                 pass
 
 
+class AudioTrackSpec(BaseModel):
+    url: str | None = None
+    bundle_path: str | None = None
+    role: str = "sfx"  # "voice" | "sfx" | "bgm"
+    start_sec: float | None = Field(default=None, ge=0.0)
+    start_frame: int | None = Field(default=None, ge=0)
+    trim_start_sec: float | None = Field(default=None, ge=0.0)
+    trim_end_sec: float | None = Field(default=None, gt=0.0)
+    volume: float = Field(default=1.0, ge=0.0, le=4.0)
+    fade_in_sec: float = Field(default=0.0, ge=0.0)
+    fade_out_sec: float = Field(default=0.0, ge=0.0)
+    loop: bool = False
+
+
+class AudioMixOptions(BaseModel):
+    duck_bgm: bool = False
+    duck_threshold: float = Field(default=0.03, gt=0.0, le=1.0)
+    duck_ratio: float = Field(default=6.0, ge=1.0, le=20.0)
+    duck_attack_ms: float = Field(default=40.0, ge=1.0, le=2000.0)
+    duck_release_ms: float = Field(default=350.0, ge=10.0, le=9000.0)
+    normalize: bool = False
+    audio_bitrate: str = "192k"
+    duration_mode: str = "video"  # "video" | "shortest" | "longest"
+
+
+class MixAudioPayload(BaseModel):
+    audio_tracks: list[AudioTrackSpec] = Field(default_factory=list)
+    audio_mix: AudioMixOptions = Field(default_factory=AudioMixOptions)
+    output_put_url: str | None = None
+
+
 class RenderJobPayload(BaseModel):
     title: str = "Untitled Animation"
     script: str | None = None
@@ -289,6 +322,8 @@ class RenderJobPayload(BaseModel):
     low_memory: bool = True
     crf: int = Field(default=19, ge=10, le=35)
     audio_url: str | None = None
+    audio_tracks: list[AudioTrackSpec] | None = None
+    audio_mix: AudioMixOptions | None = None
     blend_entry_file: str | None = None
     output_put_url: str | None = None
 
@@ -320,13 +355,237 @@ async def _upload_file_to_url(src: Path, url: str, content_type: str) -> None:
         resp.raise_for_status()
 
 
-def _find_blend_file(directory: Path, preferred: str | None = None) -> Path | None:
+def _find_entry_file(
+    directory: Path, preferred: str | None = None
+) -> tuple[Path | None, Path | None]:
+    """Returns (blend_file, script_file) from an extracted zip directory."""
     if preferred:
         candidate = (directory / preferred).resolve()
         if candidate.is_file() and str(candidate).startswith(str(directory.resolve())):
-            return candidate
+            if candidate.suffix.lower() == ".py":
+                return None, candidate
+            return candidate, None
     blends = sorted(directory.rglob("*.blend"))
-    return blends[0] if blends else None
+    if blends:
+        return blends[0], None
+    scripts = sorted(directory.rglob("*.py"))
+    if scripts:
+        return None, scripts[0]
+    return None, None
+
+
+def _resolve_bundle_file(bundle_dir: Path | None, rel_path: str) -> Path:
+    if not bundle_dir or not bundle_dir.is_dir():
+        raise RuntimeError(f"bundle_path '{rel_path}' requires an uploaded .zip bundle")
+    root = bundle_dir.resolve()
+    candidate = (root / rel_path).resolve()
+    if not str(candidate).startswith(str(root) + os.sep) and candidate != root:
+        raise RuntimeError(f"Invalid bundle_path outside bundle root: '{rel_path}'")
+    if not candidate.is_file():
+        raise RuntimeError(f"Audio file not found in bundle: '{rel_path}'")
+    return candidate
+
+
+async def _probe_media_duration(path: Path) -> float | None:
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await proc.communicate()
+        if proc.returncode == 0:
+            val = float(stdout.decode("utf-8", "ignore").strip())
+            if val > 0:
+                return val
+    except Exception:
+        pass
+    return None
+
+
+async def _prepare_audio_tracks(
+    tracks: list[AudioTrackSpec],
+    work_dir: Path,
+    bundle_dir: Path | None,
+) -> tuple[list[tuple[Path, AudioTrackSpec]], list[Path]]:
+    """Downloads URL tracks and resolves bundle_path tracks. Returns (resolved, temp_files)."""
+    resolved: list[tuple[Path, AudioTrackSpec]] = []
+    temp_files: list[Path] = []
+    audio_dir = work_dir / f"audio_mix_{uuid.uuid4().hex[:8]}"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    temp_files.append(audio_dir)
+
+    for idx, track in enumerate(tracks):
+        if track.bundle_path:
+            src_path = _resolve_bundle_file(bundle_dir, track.bundle_path)
+            resolved.append((src_path, track))
+        elif track.url:
+            ext = Path(track.url.split("?")[0]).suffix or ".bin"
+            dest = audio_dir / f"track_{idx:03d}{ext}"
+            await _download_url_to_file(track.url, dest)
+            resolved.append((dest, track))
+        else:
+            raise RuntimeError(f"Audio track #{idx} must specify either url or bundle_path")
+
+    return resolved, temp_files
+
+
+def _build_audio_filtergraph(
+    resolved_tracks: list[tuple[Path, AudioTrackSpec]],
+    mix: AudioMixOptions,
+    fps: int,
+    video_duration: float,
+    input_start_index: int,
+) -> tuple[list[str], str, str]:
+    """Builds FFmpeg input args and filter_complex graph for multi-track mixing.
+    Returns (input_args, filter_complex, output_label)."""
+    input_args: list[str] = []
+    filter_parts: list[str] = []
+    voice_labels: list[str] = []
+    bgm_labels: list[str] = []
+    sfx_labels: list[str] = []
+
+    for idx, (path, track) in enumerate(resolved_tracks):
+        if track.loop:
+            input_args += ["-stream_loop", "-1"]
+        input_args += ["-i", str(path)]
+
+        in_idx = input_start_index + idx
+        chain: list[str] = ["aformat=sample_rates=48000:channel_layouts=stereo"]
+
+        if track.trim_start_sec is not None or track.trim_end_sec is not None:
+            trim_opts: list[str] = []
+            if track.trim_start_sec is not None:
+                trim_opts.append(f"start={track.trim_start_sec:.3f}")
+            if track.trim_end_sec is not None:
+                trim_opts.append(f"end={track.trim_end_sec:.3f}")
+            chain.append(f"atrim={':'.join(trim_opts)}")
+            chain.append("asetpts=PTS-STARTPTS")
+        elif track.loop and video_duration > 0:
+            chain.append(f"atrim=0:{video_duration:.3f}")
+            chain.append("asetpts=PTS-STARTPTS")
+
+        if abs(track.volume - 1.0) > 1e-4:
+            chain.append(f"volume={track.volume:.4f}")
+
+        if track.fade_in_sec > 0:
+            chain.append(f"afade=t=in:st=0:d={track.fade_in_sec:.3f}")
+        if track.fade_out_sec > 0:
+            chain.append(f"areverse,afade=t=in:st=0:d={track.fade_out_sec:.3f},areverse")
+
+        start_sec = (
+            track.start_sec
+            if track.start_sec is not None
+            else (track.start_frame / max(1, fps) if track.start_frame is not None else 0.0)
+        )
+        delay_ms = int(round(max(0.0, start_sec) * 1000))
+        if delay_ms > 0:
+            chain.append(f"adelay={delay_ms}|{delay_ms}")
+
+        lbl = f"t{idx}"
+        filter_parts.append(f"[{in_idx}:a]{','.join(chain)}[{lbl}]")
+
+        role = (track.role or "sfx").lower()
+        if role == "voice":
+            voice_labels.append(lbl)
+        elif role == "bgm":
+            bgm_labels.append(lbl)
+        else:
+            sfx_labels.append(lbl)
+
+    def _sum_bus(labels: list[str], out_lbl: str) -> str:
+        if len(labels) == 1:
+            filter_parts.append(f"[{labels[0]}]anull[{out_lbl}]")
+        else:
+            joined = "".join(f"[{l}]" for l in labels)
+            filter_parts.append(
+                f"{joined}amix=inputs={len(labels)}:duration=longest:dropout_transition=0:normalize=0[{out_lbl}]"
+            )
+        return out_lbl
+
+    if mix.duck_bgm and voice_labels and bgm_labels:
+        _sum_bus(voice_labels, "voice_bus")
+        filter_parts.append("[voice_bus]asplit=2[voice_out][voice_sc]")
+        _sum_bus(bgm_labels, "bgm_bus")
+        filter_parts.append(
+            f"[bgm_bus][voice_sc]sidechaincompress="
+            f"threshold={mix.duck_threshold:.4f}:ratio={mix.duck_ratio:.2f}:"
+            f"attack={mix.duck_attack_ms:.1f}:release={mix.duck_release_ms:.1f}[bgm_ducked]"
+        )
+        final_inputs = ["voice_out", "bgm_ducked", *sfx_labels]
+        _sum_bus(final_inputs, "mixed_raw")
+    else:
+        all_labels = [*voice_labels, *bgm_labels, *sfx_labels]
+        _sum_bus(all_labels, "mixed_raw")
+
+    master_chain: list[str] = []
+    if mix.normalize:
+        master_chain.append("loudnorm=I=-16:TP=-1.5:LRA=11")
+    master_chain.append("alimiter=limit=0.98")
+    if mix.duration_mode == "video" and video_duration > 0:
+        master_chain.append(f"apad=whole_dur={video_duration:.3f}")
+        master_chain.append(f"atrim=0:{video_duration:.3f}")
+
+    filter_parts.append(f"[mixed_raw]{','.join(master_chain)}[aout]")
+    return input_args, ";".join(filter_parts), "[aout]"
+
+
+async def _mix_audio_onto_mp4(
+    input_mp4: Path,
+    output_mp4: Path,
+    resolved_tracks: list[tuple[Path, AudioTrackSpec]],
+    mix: AudioMixOptions,
+    fps: int,
+    fallback_duration: float,
+) -> None:
+    video_duration = await _probe_media_duration(input_mp4) or fallback_duration
+    audio_inputs, filter_complex, audio_out_label = _build_audio_filtergraph(
+        resolved_tracks=resolved_tracks,
+        mix=mix,
+        fps=fps,
+        video_duration=video_duration,
+        input_start_index=1,
+    )
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        str(input_mp4),
+        *audio_inputs,
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        "0:v:0",
+        "-map",
+        audio_out_label,
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        mix.audio_bitrate,
+    ]
+    if mix.duration_mode == "shortest":
+        cmd += ["-shortest"]
+    cmd += ["-movflags", "+faststart", str(output_mp4)]
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg audio mix failed: {stderr.decode('utf-8', 'ignore')[:500]}")
 
 
 async def _stitch_contact_sheet(frames_dir: Path, count: int, output_png: Path) -> None:
@@ -363,35 +622,58 @@ async def _encode_mp4(
     fps: int,
     crf: int,
     output_mp4: Path,
-    audio_path: Path | None,
+    audio_path: Path | None = None,
+    resolved_tracks: list[tuple[Path, AudioTrackSpec]] | None = None,
+    audio_mix: AudioMixOptions | None = None,
+    total_frames: int = 1,
 ) -> None:
     ext = "jpg" if any(frames_dir.glob("*.jpg")) else "png"
     input_pattern = str(frames_dir / f"frame_%06d.{ext}")
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-        "-framerate",
-        str(fps),
-        "-start_number",
-        str(frame_start),
-        "-i",
-        input_pattern,
-    ]
-    if audio_path and audio_path.is_file():
-        cmd += ["-i", str(audio_path)]
+    mix = audio_mix or AudioMixOptions()
+    video_duration = total_frames / max(1, fps)
 
-    if NVENC_AVAILABLE:
-        cmd += ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", str(crf), "-pix_fmt", "yuv420p"]
-    else:
-        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-pix_fmt", "yuv420p"]
+    def _build_cmd(use_nvenc: bool) -> list[str]:
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-framerate",
+            str(fps),
+            "-start_number",
+            str(frame_start),
+            "-i",
+            input_pattern,
+        ]
+        if resolved_tracks:
+            audio_inputs, filter_complex, audio_out_label = _build_audio_filtergraph(
+                resolved_tracks=resolved_tracks,
+                mix=mix,
+                fps=fps,
+                video_duration=video_duration,
+                input_start_index=1,
+            )
+            cmd += audio_inputs
+            cmd += ["-filter_complex", filter_complex, "-map", "0:v:0", "-map", audio_out_label]
+        elif audio_path and audio_path.is_file():
+            cmd += ["-i", str(audio_path)]
 
-    if audio_path and audio_path.is_file():
-        cmd += ["-c:a", "aac", "-b:a", "192k", "-shortest"]
+        if use_nvenc:
+            cmd += ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", str(crf), "-pix_fmt", "yuv420p"]
+        else:
+            cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-pix_fmt", "yuv420p"]
 
-    cmd += ["-movflags", "+faststart", str(output_mp4)]
+        if resolved_tracks:
+            cmd += ["-c:a", "aac", "-b:a", mix.audio_bitrate]
+            if mix.duration_mode == "shortest":
+                cmd += ["-shortest"]
+        elif audio_path and audio_path.is_file():
+            cmd += ["-c:a", "aac", "-b:a", mix.audio_bitrate, "-shortest"]
 
+        cmd += ["-movflags", "+faststart", str(output_mp4)]
+        return cmd
+
+    cmd = _build_cmd(NVENC_AVAILABLE)
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -400,33 +682,7 @@ async def _encode_mp4(
     _, stderr = await proc.communicate()
     if proc.returncode != 0:
         if NVENC_AVAILABLE:
-            fallback_cmd = [
-                "ffmpeg",
-                "-y",
-                "-v",
-                "error",
-                "-framerate",
-                str(fps),
-                "-start_number",
-                str(frame_start),
-                "-i",
-                input_pattern,
-            ]
-            if audio_path and audio_path.is_file():
-                fallback_cmd += ["-i", str(audio_path), "-c:a", "aac", "-b:a", "192k", "-shortest"]
-            fallback_cmd += [
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                str(crf),
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+faststart",
-                str(output_mp4),
-            ]
+            fallback_cmd = _build_cmd(False)
             fb = await asyncio.create_subprocess_exec(
                 *fallback_cmd,
                 stdout=asyncio.subprocess.PIPE,
@@ -560,6 +816,9 @@ async def _execute_render(
     script_file: Path | None,
     audio_url: str | None,
     output_put_url: str | None = None,
+    audio_tracks: list[AudioTrackSpec] | None = None,
+    audio_mix: AudioMixOptions | None = None,
+    bundle_dir: Path | None = None,
 ) -> None:
     async with render_semaphore:
         if job.cancelled:
@@ -658,21 +917,36 @@ async def _execute_render(
                 job.status = "encoding"
                 job.percent = 96
                 audio_path: Path | None = None
-                if audio_url:
-                    audio_path = work_dir / "audio_input.bin"
-                    await _download_url_to_file(audio_url, audio_path)
+                resolved_tracks: list[tuple[Path, AudioTrackSpec]] | None = None
+                temp_audio_dirs: list[Path] = []
+                try:
+                    if audio_tracks:
+                        resolved_tracks, temp_audio_dirs = await _prepare_audio_tracks(
+                            tracks=audio_tracks,
+                            work_dir=work_dir,
+                            bundle_dir=bundle_dir,
+                        )
+                    elif audio_url:
+                        audio_path = work_dir / "audio_input.bin"
+                        await _download_url_to_file(audio_url, audio_path)
 
-                await _encode_mp4(
-                    frames_dir=frames_dir,
-                    frame_start=frame_start,
-                    fps=int(cfg["fps"]),
-                    crf=int(cfg["crf"]),
-                    output_mp4=output_file,
-                    audio_path=audio_path,
-                )
-                shutil.rmtree(frames_dir, ignore_errors=True)
-                if audio_path and audio_path.exists():
-                    audio_path.unlink(missing_ok=True)
+                    await _encode_mp4(
+                        frames_dir=frames_dir,
+                        frame_start=frame_start,
+                        fps=int(cfg["fps"]),
+                        crf=int(cfg["crf"]),
+                        output_mp4=output_file,
+                        audio_path=audio_path,
+                        resolved_tracks=resolved_tracks,
+                        audio_mix=audio_mix,
+                        total_frames=total_frames,
+                    )
+                finally:
+                    shutil.rmtree(frames_dir, ignore_errors=True)
+                    if audio_path and audio_path.exists():
+                        audio_path.unlink(missing_ok=True)
+                    for tmp_dir in temp_audio_dirs:
+                        shutil.rmtree(tmp_dir, ignore_errors=True)
 
             if not output_file.is_file():
                 raise RuntimeError("Render completed but output file was not created")
@@ -756,6 +1030,7 @@ async def create_job(
 
     blend_file: Path | None = None
     script_file: Path | None = None
+    bundle_dir: Path | None = None
 
     try:
         if payload.blend_url:
@@ -767,9 +1042,10 @@ async def create_job(
                 with zipfile.ZipFile(dl_path, "r") as zf:
                     zf.extractall(extract_dir)
                 dl_path.unlink(missing_ok=True)
-                blend_file = _find_blend_file(extract_dir, payload.blend_entry_file)
-                if not blend_file:
-                    raise HTTPException(status_code=400, detail="No .blend found in zip")
+                bundle_dir = extract_dir
+                blend_file, script_file = _find_entry_file(extract_dir, payload.blend_entry_file)
+                if not blend_file and not script_file:
+                    raise HTTPException(status_code=400, detail="No .blend or .py found in zip")
             else:
                 blend_file = dl_path
 
@@ -799,11 +1075,21 @@ async def create_job(
         output_format=payload.output_format,
         total_frames=total_frames,
         work_dir=work_dir,
+        bundle_dir=bundle_dir,
+        fps=payload.fps,
     )
     jobs[job_id] = job
 
     cfg = payload.model_dump(
-        exclude={"script", "script_url", "blend_url", "audio_url", "output_put_url"}
+        exclude={
+            "script",
+            "script_url",
+            "blend_url",
+            "audio_url",
+            "audio_tracks",
+            "audio_mix",
+            "output_put_url",
+        }
     )
     asyncio.create_task(
         _execute_render(
@@ -814,9 +1100,35 @@ async def create_job(
             script_file,
             payload.audio_url,
             payload.output_put_url,
+            payload.audio_tracks,
+            payload.audio_mix,
+            bundle_dir,
         )
     )
     return {"job_id": job_id, "status": job.status, "gpu_name": GPU_NAME}
+
+
+def _parse_audio_query_params(
+    audio_tracks_json: str | None,
+    audio_mix_json: str | None,
+) -> tuple[list[AudioTrackSpec] | None, AudioMixOptions | None]:
+    parsed_tracks: list[AudioTrackSpec] | None = None
+    parsed_mix: AudioMixOptions | None = None
+    if audio_tracks_json:
+        try:
+            raw = json.loads(audio_tracks_json)
+            if not isinstance(raw, list):
+                raise ValueError("audio_tracks must be a JSON array")
+            parsed_tracks = [AudioTrackSpec.model_validate(item) for item in raw]
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid audio_tracks JSON: {exc}") from exc
+    if audio_mix_json:
+        try:
+            raw_mix = json.loads(audio_mix_json)
+            parsed_mix = AudioMixOptions.model_validate(raw_mix)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid audio_mix JSON: {exc}") from exc
+    return parsed_tracks, parsed_mix
 
 
 @app.post("/v1/render/upload")
@@ -841,11 +1153,15 @@ async def upload_and_render(
     low_memory: bool = Query(default=True),
     crf: int = Query(default=19),
     audio_url: str | None = Query(default=None),
+    audio_tracks: str | None = Query(default=None),
+    audio_mix: str | None = Query(default=None),
     blend_entry_file: str | None = Query(default=None),
     output_put_url: str | None = Query(default=None),
     authorization: str | None = Header(default=None),
 ):
     _check_auth(authorization)
+    parsed_tracks, parsed_mix = _parse_audio_query_params(audio_tracks, audio_mix)
+
     job_id = uuid.uuid4().hex[:12]
     work_dir = WORK_ROOT / job_id
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -861,15 +1177,19 @@ async def upload_and_render(
 
         blend_file: Path | None = None
         script_file: Path | None = None
+        bundle_dir: Path | None = None
         lower = safe_name.lower()
         if lower.endswith(".zip"):
             extract_dir = work_dir / "bundle"
             with zipfile.ZipFile(upload_path, "r") as zf:
                 zf.extractall(extract_dir)
             upload_path.unlink(missing_ok=True)
-            blend_file = _find_blend_file(extract_dir, blend_entry_file)
-            if not blend_file:
-                raise HTTPException(status_code=400, detail="No .blend found in uploaded zip")
+            bundle_dir = extract_dir
+            blend_file, script_file = _find_entry_file(extract_dir, blend_entry_file)
+            if not blend_file and not script_file:
+                raise HTTPException(
+                    status_code=400, detail="No .blend or .py found in uploaded zip"
+                )
         elif lower.endswith(".py"):
             script_file = upload_path
         else:
@@ -898,6 +1218,8 @@ async def upload_and_render(
         output_format=output_format,
         total_frames=total_frames,
         work_dir=work_dir,
+        bundle_dir=bundle_dir,
+        fps=fps,
     )
     jobs[job_id] = job
 
@@ -929,9 +1251,146 @@ async def upload_and_render(
             script_file,
             audio_url,
             output_put_url,
+            parsed_tracks,
+            parsed_mix,
+            bundle_dir,
         )
     )
     return {"job_id": job_id, "status": job.status, "gpu_name": GPU_NAME}
+
+
+async def _run_post_mix(
+    job: JobState,
+    tracks: list[AudioTrackSpec],
+    mix: AudioMixOptions,
+    bundle_dir: Path | None,
+    output_put_url: str | None,
+) -> dict[str, object]:
+    if not tracks:
+        raise HTTPException(status_code=400, detail="Provide at least one audio track to mix")
+    if job.status != "completed" or not job.output_path or not job.output_path.is_file():
+        raise HTTPException(
+            status_code=409,
+            detail=f"Job {job.job_id} must be completed with an MP4 output before mixing (status={job.status})",
+        )
+    if job.output_format != "mp4":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Audio mixing is only supported on mp4 render jobs (got {job.output_format})",
+        )
+    if not job.work_dir:
+        raise HTTPException(status_code=500, detail="Job working directory unavailable")
+
+    started = time.monotonic()
+    temp_dirs: list[Path] = []
+    mixed_tmp = job.work_dir / f"output_mixed_{uuid.uuid4().hex[:8]}.mp4"
+    try:
+        resolved_tracks, temp_dirs = await _prepare_audio_tracks(
+            tracks=tracks,
+            work_dir=job.work_dir,
+            bundle_dir=bundle_dir or job.bundle_dir,
+        )
+        fallback_dur = job.total_frames / max(1, job.fps)
+        await _mix_audio_onto_mp4(
+            input_mp4=job.output_path,
+            output_mp4=mixed_tmp,
+            resolved_tracks=resolved_tracks,
+            mix=mix,
+            fps=job.fps,
+            fallback_duration=fallback_dur,
+        )
+        mixed_tmp.replace(job.output_path)
+        job.output_bytes = job.output_path.stat().st_size
+        if output_put_url:
+            await _upload_file_to_url(job.output_path, output_put_url, job.content_type)
+        mix_ms = int((time.monotonic() - started) * 1000)
+        logger.info(
+            "Post-render audio mix for job %s completed in %dms (%d tracks, %d bytes)",
+            job.job_id,
+            mix_ms,
+            len(tracks),
+            job.output_bytes,
+        )
+        return {
+            "job_id": job.job_id,
+            "status": job.status,
+            "tracks_mixed": len(tracks),
+            "output_bytes": job.output_bytes,
+            "mix_duration_ms": mix_ms,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if mixed_tmp.exists():
+            mixed_tmp.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"Audio mix failed: {exc}") from exc
+    finally:
+        for tmp_dir in temp_dirs:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@app.post("/v1/render/jobs/{job_id}/mix")
+async def mix_job_audio(
+    job_id: str,
+    payload: MixAudioPayload,
+    authorization: str | None = Header(default=None),
+):
+    _check_auth(authorization)
+    job = jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+    return await _run_post_mix(
+        job=job,
+        tracks=payload.audio_tracks,
+        mix=payload.audio_mix,
+        bundle_dir=job.bundle_dir,
+        output_put_url=payload.output_put_url,
+    )
+
+
+@app.post("/v1/render/jobs/{job_id}/mix/upload")
+async def mix_job_audio_upload(
+    job_id: str,
+    request: Request,
+    audio_tracks: str = Query(...),
+    audio_mix: str | None = Query(default=None),
+    output_put_url: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
+):
+    _check_auth(authorization)
+    job = jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+    if not job.work_dir:
+        raise HTTPException(status_code=500, detail="Job working directory unavailable")
+
+    parsed_tracks, parsed_mix = _parse_audio_query_params(audio_tracks, audio_mix)
+    if not parsed_tracks:
+        raise HTTPException(status_code=400, detail="Provide at least one audio track")
+
+    upload_dir = job.work_dir / f"mix_bundle_{uuid.uuid4().hex[:8]}"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = upload_dir / "audio_bundle.zip"
+    extract_dir = upload_dir / "extracted"
+    try:
+        with zip_path.open("wb") as fh:
+            async for chunk in request.stream():
+                if chunk:
+                    fh.write(chunk)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(extract_dir)
+        zip_path.unlink(missing_ok=True)
+        return await _run_post_mix(
+            job=job,
+            tracks=parsed_tracks,
+            mix=parsed_mix or AudioMixOptions(),
+            bundle_dir=extract_dir,
+            output_put_url=output_put_url,
+        )
+    except zipfile.BadZipFile as exc:
+        raise HTTPException(status_code=400, detail="Uploaded body must be a valid .zip archive") from exc
+    finally:
+        shutil.rmtree(upload_dir, ignore_errors=True)
 
 
 @app.post("/v1/render/jobs/{job_id}/cancel")

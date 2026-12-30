@@ -116,9 +116,34 @@ def has_nvenc() -> bool:
         return False
 
 
+def detect_sys_ram_gb() -> int:
+    """Detect effective container/host system RAM in GB (respecting cgroup v2/v1 limits)."""
+    candidates: list[int] = []
+    for p in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            raw = Path(p).read_text(encoding="utf-8").strip()
+            if raw.isdigit():
+                val = int(raw)
+                # Ignore "unlimited" sentinel values (> 16 TB)
+                if 0 < val < 16 * 1024 * 1024 * 1024 * 1024:
+                    candidates.append(max(1, val // (1024 * 1024 * 1024)))
+        except Exception:
+            pass
+    try:
+        for ln in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if ln.startswith("MemTotal:"):
+                kb = int(ln.split()[1])
+                candidates.append(max(1, kb // (1024 * 1024)))
+                break
+    except Exception:
+        pass
+    return min(candidates) if candidates else 16
+
+
 GPU_NAME = detect_gpu_name()
 GPU_COUNT = detect_gpu_count()
 GPU_VRAM_GB = detect_gpu_vram_gb()
+SYS_RAM_GB = detect_sys_ram_gb()
 CPU_COUNT = os.cpu_count() or 4
 BLENDER_VERSION = detect_blender_version()
 NVENC_AVAILABLE = has_nvenc()
@@ -170,6 +195,7 @@ def choose_parallel_workers(engine: str, output_format: str, total_frames: int, 
     eng = engine.strip().upper()
     by_cpu = max(1, CPU_COUNT // 2)
     if eng in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT", "EEVEE"):
+        is_25d = preset.strip().lower() in ("2.5d", "2.5d-shorts")
         if GPU_VRAM_GB >= 32:
             per_gpu = 4
         elif GPU_VRAM_GB >= 22:
@@ -180,8 +206,11 @@ def choose_parallel_workers(engine: str, output_format: str, total_frames: int, 
             per_gpu = 1
         if total_frames < 150:
             per_gpu = min(per_gpu, 2)
+        # Guard against container system RAM OOM (each 2.5D BlenderKit worker needs ~6.5-7 GB RAM)
+        ram_per_worker_gb = 7 if is_25d else 4
+        by_ram = max(1, SYS_RAM_GB // ram_per_worker_gb)
         cap = per_gpu * GPU_COUNT
-        return min(cap, by_cpu, total_frames)
+        return min(cap, by_cpu, by_ram, total_frames)
 
     if GPU_COUNT > 1:
         per_gpu = 2 if (GPU_VRAM_GB >= 16 and total_frames >= 40 * GPU_COUNT) else 1
@@ -820,16 +849,17 @@ async def _encode_mp4(
 async def _prepare_scene_blend(
     job: JobState,
     cfg: dict[str, object],
+    work_dir: Path,
     frames_dir: Path,
     blend_file: Path | None,
     script_file: Path,
     bundle_dir: Path | None,
 ) -> tuple[Path, list[str], float]:
     """Execute user `scene.py` ONCE in a single Blender process and save an uncompressed
-    `.blend` to RAM disk (`/dev/shm`), eliminating N× redundant scene construction,
-    parallel BlenderKit cache races, and N× peak startup RAM across parallel workers!"""
+    `.blend` on fast NVMe (`work_dir`, NOT `/dev/shm` so we never pin GBs of container RAM!),
+    eliminating N× redundant scene construction and parallel BlenderKit cache races."""
     t0 = time.monotonic()
-    prepared_path = frames_dir / "_prepared_scene.blend"
+    prepared_path = work_dir / "_prepared_scene.blend"
     hook_cfg = {
         **cfg,
         "frames_dir": str(frames_dir),
@@ -900,9 +930,11 @@ async def _run_blender_pass(
     output_format: str,
     bundle_dir: Path | None = None,
     rebind_subtitles: bool = False,
+    shared_tail: list[str] | None = None,
 ) -> tuple[list[str], int | None]:
     worker_progress = [0] * len(ranges)
-    tail_lines: list[str] = []
+    tail_lines: list[str] = shared_tail if shared_tail is not None else []
+    tail_lines.clear()
     job.active_procs = []
     job.workers_used = len(ranges)
     first_error_code: int | None = None
@@ -1053,7 +1085,7 @@ async def _execute_render(
 
         job.total_frames = total_frames
         logger.info(
-            "Render job %s starting: format=%s engine=%s preset=%s total_frames=%d workers=%d (GPU=%s %dGB)",
+            "Render job %s starting: format=%s engine=%s preset=%s total_frames=%d workers=%d (GPU=%s %dGB VRAM, %dGB RAM)",
             job.job_id,
             output_format,
             cfg["engine"],
@@ -1062,6 +1094,7 @@ async def _execute_render(
             len(ranges),
             GPU_NAME,
             GPU_VRAM_GB,
+            SYS_RAM_GB,
         )
 
         tail_lines: list[str] = []
@@ -1069,20 +1102,20 @@ async def _execute_render(
         prepared_blend: Path | None = None
         try:
             # Build-Once-Then-Fork: when rendering a Python scene.py across multiple parallel workers,
-            # execute scene.py ONCE and fork all workers directly from the RAM-disk `.blend`!
+            # execute scene.py ONCE and fork all workers directly from the NVMe `.blend`!
             active_blend = blend_file
             active_script = script_file
             rebind_subs = False
             if script_file is not None and len(ranges) > 1 and os.getenv("BLENDER_DISABLE_BUILD_ONCE", "") != "1":
                 prepared_blend, tail_lines, build_s = await _prepare_scene_blend(
-                    job, cfg, frames_dir, blend_file, script_file, bundle_dir
+                    job, cfg, work_dir, frames_dir, blend_file, script_file, bundle_dir
                 )
                 active_blend = prepared_blend
                 active_script = None
                 rebind_subs = True
 
             t_render0 = time.monotonic()
-            # Graceful OOM worker step-down (e.g. 4->2->1 or 3->2->1) reusing prepared_blend!
+            # Graceful OOM worker step-down (e.g. 4->2->1 or 3->2->1) reusing NVMe prepared_blend!
             attempt_counts: list[int] = [len(ranges)]
             if len(ranges) > 2:
                 attempt_counts.append(2)
@@ -1094,6 +1127,11 @@ async def _execute_render(
                 if attempt_idx > 0:
                     for p_img in frames_dir.glob("frame_*"):
                         p_img.unlink(missing_ok=True)
+                    # If stepping all the way down to 1 worker after OOM, move frames off /dev/shm too
+                    if w_count == 1 and str(frames_dir).startswith(str(SHM_ROOT)):
+                        shutil.rmtree(frames_dir, ignore_errors=True)
+                        frames_dir = work_dir / "frames"
+                        frames_dir.mkdir(parents=True, exist_ok=True)
                     job.current_frame = 0
                     job.percent = 0
                 try:
@@ -1109,6 +1147,7 @@ async def _execute_render(
                         output_format,
                         bundle_dir=bundle_dir,
                         rebind_subtitles=rebind_subs,
+                        shared_tail=tail_lines,
                     )
                     ranges = cur_ranges
                     break

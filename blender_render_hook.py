@@ -35,12 +35,155 @@ def resolve_engine_id(requested: str) -> str:
     return "CYCLES" if "CYCLES" in valid else next(iter(valid))
 
 
+def _detect_eevee_gpu_renderer() -> str:
+    """Query Blender's actual OpenGL/Vulkan GPU renderer so software Mesa fallback is immediately visible."""
+    try:
+        import gpu
+        renderer = gpu.platform.renderer_get() or "unknown"
+        backend = gpu.platform.backend_type_get() or "EGL"
+        return f"{backend}: {renderer}"
+    except Exception:
+        return "GPU EGL"
+
+
+def _scene_has_world_volume(scene: bpy.types.Scene) -> bool:
+    """Check whether the scene's world shader actually uses a Volume output."""
+    world = getattr(scene, "world", None)
+    if not world or not getattr(world, "use_nodes", False) or not world.node_tree:
+        return False
+    for node in world.node_tree.nodes:
+        if node.type == "OUTPUT_WORLD":
+            vol_in = node.inputs.get("Volume")
+            if vol_in is not None and vol_in.is_linked:
+                return True
+    return False
+
+
+def _enable_gpu_compositor(scene: bpy.types.Scene) -> None:
+    """Force Blender 5.3.1 Compositor onto the GPU instead of slow CPU readback."""
+    try:
+        if hasattr(scene.render, "compositor_device"):
+            scene.render.compositor_device = "GPU"
+    except Exception:
+        pass
+    try:
+        if hasattr(scene.render, "compositor_precision"):
+            scene.render.compositor_precision = "AUTO"
+    except Exception:
+        pass
+
+
+def _rebind_gpu_handdrawn_subtitles(scene: bpy.types.Scene, bundle_dir: str | None) -> None:
+    """Re-bind cached frame_change_pre handler for bundled `subs/manifest.json` stickers.
+    Critical for Build-Once `.blend` parallel workers because Python bpy.app.handlers are not
+    serialized inside `.blend` files, while compositor nodes and loaded images ARE preserved."""
+    if not bundle_dir:
+        return
+    subs_dir = Path(bundle_dir) / "subs"
+    manifest_path = subs_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        items = manifest.get("items") or []
+        if not items:
+            return
+        y_offset = float(manifest.get("yOffset", 1470))
+
+        nt = getattr(scene, "compositing_node_group", None) or getattr(scene, "node_tree", None)
+        if nt is None:
+            return
+
+        # Find existing nodes created by scene.py's attach_gpu_handdrawn_subtitles()
+        img_node = nt.nodes.get("FrostSub_Image")
+        scale_node = nt.nodes.get("FrostSub_Scale")
+        trans_node = nt.nodes.get("FrostSub_Translate")
+        ao_node = nt.nodes.get("FrostSub_AlphaOver")
+        if not (img_node and scale_node and trans_node and ao_node):
+            # Fallback lookup by node types if scene.py used unnamed nodes
+            img_nodes = [n for n in nt.nodes if n.type == "IMAGE"]
+            ao_nodes = [n for n in nt.nodes if n.type == "ALPHAOVER"]
+            sc_nodes = [n for n in nt.nodes if n.type == "SCALE"]
+            tr_nodes = [n for n in nt.nodes if n.type == "TRANSLATE"]
+            if img_nodes and ao_nodes and sc_nodes and tr_nodes:
+                img_node, ao_node, scale_node, trans_node = img_nodes[-1], ao_nodes[-1], sc_nodes[-1], tr_nodes[-1]
+            else:
+                return
+
+        fac_sock = next((s for s in ao_node.inputs if s.name in ("Factor", "Fac")), ao_node.inputs[0])
+
+        loaded_imgs = []
+        for it in items:
+            bn = os.path.basename(it.get("file", ""))
+            fp = subs_dir / bn
+            if not fp.is_file():
+                continue
+            im = bpy.data.images.load(str(fp), check_existing=True)
+            try:
+                im.colorspace_settings.name = "sRGB"
+                im.alpha_mode = "STRAIGHT"
+            except Exception:
+                pass
+            loaded_imgs.append((float(it["startSec"]), float(it["endSec"]), im))
+        if not loaded_imgs:
+            return
+
+        state = {"res": None, "img": None, "fac": None}
+
+        def _update_sub_for_frame(scn, _depsgraph=None):
+            fps_val = max(1.0, float(scn.render.fps))
+            t_sec = max(0.0, (scn.frame_current - 1) / fps_val)
+            res_x = float(scn.render.resolution_x)
+            res_y = float(scn.render.resolution_y)
+            if state["res"] != (res_x, res_y):
+                sx = res_x / 1080.0
+                sy = res_y / 1920.0
+                if "X" in scale_node.inputs:
+                    scale_node.inputs["X"].default_value = sx
+                if "Y" in scale_node.inputs:
+                    scale_node.inputs["Y"].default_value = sy
+                trans_node.inputs["X"].default_value = 0.0
+                trans_node.inputs["Y"].default_value = (res_y * 0.5) - ((y_offset + 130.0) * sy)
+                state["res"] = (res_x, res_y)
+            matched = None
+            for s0, s1, im in loaded_imgs:
+                if s0 <= t_sec <= s1:
+                    matched = im
+                    break
+            if matched is not None:
+                if state["img"] is not matched:
+                    img_node.image = matched
+                    state["img"] = matched
+                if state["fac"] != 1.0:
+                    fac_sock.default_value = 1.0
+                    state["fac"] = 1.0
+            else:
+                if state["fac"] != 0.0:
+                    fac_sock.default_value = 0.0
+                    state["fac"] = 0.0
+
+        # Replace any stale handler and register once on frame_change_pre (not twice per frame!)
+        for hlist in (bpy.app.handlers.frame_change_pre, bpy.app.handlers.render_pre):
+            for h in list(hlist):
+                if getattr(h, "_frost_sub_handler", False):
+                    hlist.remove(h)
+        _update_sub_for_frame._frost_sub_handler = True
+        bpy.app.handlers.frame_change_pre.append(_update_sub_for_frame)
+        _update_sub_for_frame(scene)
+        print(f"FROST_SUBS_REBOUND count={len(loaded_imgs)}", flush=True)
+    except Exception as exc:
+        print(f"FROST_SUBS_REBIND_WARN {exc}", flush=True)
+
+
 def configure_engine(scene: bpy.types.Scene, engine_req: str, cfg: dict) -> str:
     engine = resolve_engine_id(engine_req)
     scene.render.engine = engine
     preset = str(cfg.get("preset", "2d")).lower()
     samples = int(cfg.get("samples", 8))
     low_memory = bool(cfg.get("low_memory", True))
+
+    # Always run Blender 5.3.1 Compositor (Fog Glow + GPU subtitles) on GPU!
+    _enable_gpu_compositor(scene)
 
     if engine in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
         eevee = scene.eevee
@@ -54,40 +197,75 @@ def configure_engine(scene: bpy.types.Scene, engine_req: str, cfg: dict) -> str:
             eevee.use_volumetric_shadows = False
 
         if is_25d:
-            # High-speed realistic 2.5D lighting: 1:2 resolution denoised raytracing,
-            # crisp 0.75x soft shadows, fast volumetric slicing, and AgX tone mapping.
+            # High-speed realistic 2.5D lighting: respect tighter scene-configured values
+            # instead of clobbering them back up to heavier defaults!
             if hasattr(eevee, "ray_tracing_method"):
                 try:
                     eevee.ray_tracing_method = "SCREEN"
                 except Exception:
                     pass
+            if hasattr(eevee, "use_fast_gi"):
+                try:
+                    eevee.use_fast_gi = True
+                except Exception:
+                    pass
+            for attr, val in (
+                ("fast_gi_resolution", "2"),
+                ("fast_gi_ray_count", 1),
+                ("fast_gi_step_count", 6),
+                ("gi_diffuse_bounces", 1),
+                ("shadow_ray_count", 1),
+                ("shadow_step_count", 3),
+                ("shadow_pool_size", "256"),
+            ):
+                if hasattr(eevee, attr):
+                    try:
+                        setattr(eevee, attr, val)
+                    except Exception:
+                        pass
             rt_opts = getattr(eevee, "ray_tracing_options", None)
             if rt_opts is not None:
+                # Keep coarser preview scale ("4" / "8") if scene already requested it; default to "2"
+                cur_res = str(getattr(rt_opts, "resolution_scale", "1"))
+                if cur_res not in ("2", "4", "8", "16"):
+                    try:
+                        rt_opts.resolution_scale = "2"
+                    except Exception:
+                        pass
                 for attr, val in (
-                    ("resolution_scale", "2"),
+                    ("screen_trace_quality", 0.25),
+                    ("trace_max_roughness", 0.35),
                     ("use_denoise", True),
                     ("denoise_spatial", True),
-                    ("denoise_temporal", True),
-                    ("denoise_bilateral", True),
+                    ("denoise_bilateral", False),
                 ):
                     if hasattr(rt_opts, attr):
                         try:
                             setattr(rt_opts, attr, val)
                         except Exception:
                             pass
+                if hasattr(rt_opts, "denoise_temporal") and cur_res == "2":
+                    try:
+                        rt_opts.denoise_temporal = True
+                    except Exception:
+                        pass
             if hasattr(eevee, "shadow_resolution_scale"):
                 try:
-                    eevee.shadow_resolution_scale = 0.75
+                    # Never loosen a tighter scene shadow scale (e.g. 0.50 in preview or 0.65 in prod)
+                    cur_s = float(eevee.shadow_resolution_scale)
+                    if cur_s > 0.70 or cur_s <= 0.0:
+                        eevee.shadow_resolution_scale = 0.65
                 except Exception:
                     pass
+            has_vol = _scene_has_world_volume(scene)
             if hasattr(eevee, "volumetric_tile_size"):
                 try:
-                    eevee.volumetric_tile_size = "8"
+                    eevee.volumetric_tile_size = "8" if has_vol else "16"
                 except Exception:
                     pass
             if hasattr(eevee, "volumetric_samples"):
                 try:
-                    eevee.volumetric_samples = min(int(eevee.volumetric_samples), 32)
+                    eevee.volumetric_samples = min(int(eevee.volumetric_samples), 32 if has_vol else 8)
                 except Exception:
                     pass
             try:
@@ -101,10 +279,19 @@ def configure_engine(scene: bpy.types.Scene, engine_req: str, cfg: dict) -> str:
             except Exception:
                 pass
 
+        if hasattr(scene.render, "use_simplify"):
+            try:
+                scene.render.use_simplify = True
+                if hasattr(scene.render, "simplify_subdivision_render"):
+                    scene.render.simplify_subdivision_render = 0
+            except Exception:
+                pass
+
         if hasattr(scene.render, "use_persistent_data"):
             scene.render.use_persistent_data = True
-        mode_tag = "GPU EGL 2.5D-RT" if is_25d else "GPU EGL"
-        return f"{engine} ({mode_tag})"
+        hw_info = _detect_eevee_gpu_renderer()
+        mode_tag = "2.5D-RT" if is_25d else "2D"
+        return f"{engine} ({mode_tag}, {hw_info})"
 
     prefs = bpy.context.preferences.addons["cycles"].preferences
     chosen_backend = "CPU"
@@ -213,6 +400,21 @@ def main() -> None:
             cam.location = (0.0, -8.0, 3.0)
             cam.rotation_euler = (1.25, 0.0, 0.0)
         scene.camera = cam
+
+    # Build-Once `.blend` preparation mode: execute user script ONCE, save uncompressed
+    # `.blend` to RAM disk (/dev/shm), and exit so N parallel workers skip scene.py completely!
+    save_prepared_blend = cfg.get("save_prepared_blend")
+    if save_prepared_blend:
+        out_blend = Path(str(save_prepared_blend))
+        out_blend.parent.mkdir(parents=True, exist_ok=True)
+        bpy.ops.wm.save_as_mainfile(filepath=str(out_blend), compress=False)
+        print(f"FROST_PREPARED_BLEND {out_blend}", flush=True)
+        return
+
+    # Re-bind GPU hand-drawn subtitle handler if bundle_dir contains subs/manifest.json
+    # (essential when loading from a Build-Once prepared.blend where Python handlers aren't saved!)
+    if cfg.get("rebind_subtitles") and cfg.get("bundle_dir"):
+        _rebind_gpu_handdrawn_subtitles(scene, str(cfg["bundle_dir"]))
 
     if output_format == "png":
         scene.render.image_settings.file_format = "PNG"

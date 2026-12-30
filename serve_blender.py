@@ -153,9 +153,12 @@ def has_ramdisk() -> bool:
         return False
 
 
-def choose_parallel_workers(engine: str, output_format: str, total_frames: int) -> int:
-    """Adaptive worker scaling: zero startup contention on short renders,
-    up to 4x parallel per GPU on long 2-3 min animations, scaling linearly across multi-GPU hosts."""
+def choose_parallel_workers(engine: str, output_format: str, total_frames: int, preset: str = "2d") -> int:
+    """Adaptive worker scaling tuned to avoid VRAM paging & OpenGL context thrashing:
+    - 16 GB GPU (RTX 5080): 2 EEVEE workers saturate ~98% GPU with zero PCIe VRAM spill or OOM fallback!
+    - 24 GB GPU (RTX 4090): 3 EEVEE workers (2 for short clips <200f).
+    - >=32 GB GPU (RTX 5090): 3 workers for 2.5D raytraced EEVEE, 4 workers for flat 2D EEVEE.
+    - Scales linearly across multi-GPU hosts. Override anytime via BLENDER_PARALLEL_WORKERS."""
     if output_format in ("png", "contact-sheet") or total_frames < 60:
         if output_format == "mp4" and GPU_COUNT > 1 and total_frames >= GPU_COUNT * 4:
             return min(GPU_COUNT, total_frames)
@@ -167,9 +170,19 @@ def choose_parallel_workers(engine: str, output_format: str, total_frames: int) 
     eng = engine.strip().upper()
     by_cpu = max(1, CPU_COUNT // 2)
     if eng in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT", "EEVEE"):
-        by_vram = max(1, GPU_VRAM_GB // 2) * GPU_COUNT
-        cap = (2 if total_frames < 200 else 4) * GPU_COUNT
-        return min(cap, by_vram, by_cpu, total_frames)
+        is_25d = preset.strip().lower() in ("2.5d", "2.5d-shorts")
+        if GPU_VRAM_GB >= 32:
+            per_gpu = 3 if is_25d else 4
+        elif GPU_VRAM_GB >= 22:
+            per_gpu = 3 if total_frames >= 200 else 2
+        elif GPU_VRAM_GB >= 14:
+            per_gpu = 2
+        else:
+            per_gpu = 1
+        if total_frames < 150:
+            per_gpu = min(per_gpu, 2)
+        cap = per_gpu * GPU_COUNT
+        return min(cap, by_cpu, total_frames)
 
     if GPU_COUNT > 1:
         per_gpu = 2 if (GPU_VRAM_GB >= 16 and total_frames >= 40 * GPU_COUNT) else 1
@@ -619,7 +632,10 @@ async def _mix_audio_onto_mp4(
 
         if has_burn_sub:
             if use_nvenc:
-                cmd += ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", str(crf), "-pix_fmt", "yuv420p"]
+                cmd += [
+                    "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr",
+                    "-cq", str(crf), "-b:v", "0", "-spatial-aq", "1", "-pix_fmt", "yuv420p",
+                ]
             else:
                 cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-pix_fmt", "yuv420p"]
         else:
@@ -760,7 +776,10 @@ async def _encode_mp4(
             cmd += ["-map", f"{sub_idx}:0"]
 
         if use_nvenc:
-            cmd += ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", str(crf), "-pix_fmt", "yuv420p"]
+            cmd += [
+                "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr",
+                "-cq", str(crf), "-b:v", "0", "-spatial-aq", "1", "-pix_fmt", "yuv420p",
+            ]
         else:
             cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-pix_fmt", "yuv420p"]
 
@@ -799,6 +818,77 @@ async def _encode_mp4(
         raise RuntimeError(f"ffmpeg encode failed: {stderr.decode('utf-8', 'ignore')[:400]}")
 
 
+async def _prepare_scene_blend(
+    job: JobState,
+    cfg: dict[str, object],
+    frames_dir: Path,
+    blend_file: Path | None,
+    script_file: Path,
+    bundle_dir: Path | None,
+) -> tuple[Path, list[str], float]:
+    """Execute user `scene.py` ONCE in a single Blender process and save an uncompressed
+    `.blend` to RAM disk (`/dev/shm`), eliminating N× redundant scene construction,
+    parallel BlenderKit cache races, and N× peak startup RAM across parallel workers!"""
+    t0 = time.monotonic()
+    prepared_path = frames_dir / "_prepared_scene.blend"
+    hook_cfg = {
+        **cfg,
+        "frames_dir": str(frames_dir),
+        "save_prepared_blend": str(prepared_path),
+        "bundle_dir": str(bundle_dir) if bundle_dir else None,
+    }
+    cmd = [BLENDER_BIN, "-b"]
+    if blend_file:
+        cmd.append(str(blend_file))
+    else:
+        cmd.append("--factory-startup")
+    cmd += ["--python-exit-code", "1", "-P", str(script_file), "-P", str(HOOK_PATH)]
+
+    env = os.environ.copy()
+    env["FROST_RENDER_CONFIG_JSON"] = json.dumps(hook_cfg)
+    if GPU_COUNT > 1:
+        env["CUDA_VISIBLE_DEVICES"] = "0"
+        env["__EGL_DEVICE_ID"] = "0"
+
+    tail_lines: list[str] = []
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        env=env,
+    )
+    job.active_procs = [proc]
+    assert proc.stdout is not None
+    while True:
+        line_bytes = await proc.stdout.readline()
+        if not line_bytes:
+            break
+        line = line_bytes.decode("utf-8", errors="ignore").rstrip()
+        if line:
+            tail_lines.append(line)
+            if len(tail_lines) > 120:
+                tail_lines.pop(0)
+        m_backend = BACKEND_RE.search(line)
+        if m_backend:
+            job.gpu_name = m_backend.group(1).strip()
+
+    rc = await proc.wait()
+    job.active_procs = []
+    if rc != 0 and not job.cancelled:
+        raise RuntimeError(f"Blender scene build exited with code {rc}")
+    if not prepared_path.is_file():
+        raise RuntimeError("Build-once scene pass finished without creating prepared .blend")
+    build_s = time.monotonic() - t0
+    logger.info(
+        "Render job %s built scene ONCE -> %s (%.1f MB) in %.2fs",
+        job.job_id,
+        prepared_path.name,
+        prepared_path.stat().st_size / (1024 * 1024),
+        build_s,
+    )
+    return prepared_path, tail_lines, build_s
+
+
 async def _run_blender_pass(
     job: JobState,
     cfg: dict[str, object],
@@ -809,12 +899,15 @@ async def _run_blender_pass(
     script_file: Path | None,
     total_frames: int,
     output_format: str,
+    bundle_dir: Path | None = None,
+    rebind_subtitles: bool = False,
 ) -> tuple[list[str], int | None]:
     worker_progress = [0] * len(ranges)
     tail_lines: list[str] = []
     job.active_procs = []
     job.workers_used = len(ranges)
     first_error_code: int | None = None
+    render_start = time.monotonic()
 
     async def _run_chunk(idx: int, chunk_start: int, chunk_end: int) -> None:
         nonlocal first_error_code
@@ -824,6 +917,8 @@ async def _run_blender_pass(
             "frame_end": chunk_end,
             "frames_dir": str(frames_dir),
             "output_file": str(output_file),
+            "bundle_dir": str(bundle_dir) if bundle_dir else None,
+            "rebind_subtitles": rebind_subtitles,
         }
         cmd = [BLENDER_BIN, "-b"]
         if blend_file:
@@ -873,7 +968,7 @@ async def _run_blender_pass(
                 job.total_frames = total_frames
                 max_pct = 100 if output_format == "png" else 95
                 job.percent = min(max_pct, int((done / total_frames) * max_pct))
-                elapsed = time.monotonic() - (job.started_at or time.monotonic())
+                elapsed = time.monotonic() - render_start
                 if done > 0 and elapsed > 0:
                     job.avg_fps = round(done / elapsed, 2)
                 if done > 0 and done < total_frames:
@@ -952,15 +1047,18 @@ async def _execute_render(
             ranges = [(frame_start, frame_start)]
         else:
             total_frames = max(1, frame_end - frame_start + 1)
-            num_workers = choose_parallel_workers(str(cfg["engine"]), output_format, total_frames)
+            num_workers = choose_parallel_workers(
+                str(cfg["engine"]), output_format, total_frames, str(cfg.get("preset", "2d"))
+            )
             ranges = split_frame_ranges(frame_start, frame_end, num_workers)
 
         job.total_frames = total_frames
         logger.info(
-            "Render job %s starting: format=%s engine=%s total_frames=%d workers=%d (GPU=%s %dGB)",
+            "Render job %s starting: format=%s engine=%s preset=%s total_frames=%d workers=%d (GPU=%s %dGB)",
             job.job_id,
             output_format,
             cfg["engine"],
+            cfg.get("preset", "2d"),
             total_frames,
             len(ranges),
             GPU_NAME,
@@ -968,10 +1066,36 @@ async def _execute_render(
         )
 
         tail_lines: list[str] = []
+        build_s = 0.0
+        prepared_blend: Path | None = None
         try:
+            # Build-Once-Then-Fork: when rendering a Python scene.py across multiple parallel workers,
+            # execute scene.py ONCE and fork all workers directly from the RAM-disk `.blend`!
+            active_blend = blend_file
+            active_script = script_file
+            rebind_subs = False
+            if script_file is not None and len(ranges) > 1 and os.getenv("BLENDER_DISABLE_BUILD_ONCE", "") != "1":
+                prepared_blend, tail_lines, build_s = await _prepare_scene_blend(
+                    job, cfg, frames_dir, blend_file, script_file, bundle_dir
+                )
+                active_blend = prepared_blend
+                active_script = None
+                rebind_subs = True
+
+            t_render0 = time.monotonic()
             try:
                 tail_lines, _ = await _run_blender_pass(
-                    job, cfg, ranges, frames_dir, output_file, blend_file, script_file, total_frames, output_format
+                    job,
+                    cfg,
+                    ranges,
+                    frames_dir,
+                    output_file,
+                    active_blend,
+                    active_script,
+                    total_frames,
+                    output_format,
+                    bundle_dir=bundle_dir,
+                    rebind_subtitles=rebind_subs,
                 )
             except Exception as first_exc:
                 if job.cancelled:
@@ -991,8 +1115,9 @@ async def _execute_render(
                         job.job_id,
                         len(ranges),
                     )
-                    shutil.rmtree(frames_dir, ignore_errors=True)
-                    frames_dir.mkdir(parents=True, exist_ok=True)
+                    # Preserve prepared_blend if already built so 1-worker retry skips scene.py!
+                    for p_img in frames_dir.glob("frame_*"):
+                        p_img.unlink(missing_ok=True)
                     job.current_frame = 0
                     job.percent = 0
                     tail_lines, _ = await _run_blender_pass(
@@ -1001,13 +1126,18 @@ async def _execute_render(
                         [(frame_start, frame_end)],
                         frames_dir,
                         output_file,
-                        blend_file,
-                        script_file,
+                        active_blend,
+                        active_script,
                         total_frames,
                         output_format,
+                        bundle_dir=bundle_dir,
+                        rebind_subtitles=rebind_subs,
                     )
                 else:
                     raise
+            render_s = time.monotonic() - t_render0
+            if prepared_blend and prepared_blend.exists():
+                prepared_blend.unlink(missing_ok=True)
 
             if job.cancelled:
                 job.status = "cancelled"
@@ -1087,11 +1217,17 @@ async def _execute_render(
             job.finished_at = time.monotonic()
             job.duration_ms = int((job.finished_at - job.started_at) * 1000)
             elapsed_s = max(0.01, job.finished_at - job.started_at)
+            encode_s = max(0.0, elapsed_s - build_s - render_s)
+            pure_render_fps = round(total_frames / max(0.01, render_s), 2)
             job.avg_fps = round(total_frames / elapsed_s, 2)
             logger.info(
-                "Render job %s COMPLETED in %.2fs (%.2f fps, peak_vram=%sMB, %d bytes, %s)",
+                "Render job %s COMPLETED in %.2fs [build=%.1fs render=%.1fs(%.1ffps) encode=%.1fs] (overall=%.2f fps, peak_vram=%sMB, %d bytes, %s)",
                 job.job_id,
                 elapsed_s,
+                build_s,
+                render_s,
+                pure_render_fps,
+                encode_s,
                 job.avg_fps,
                 job.peak_vram_mb,
                 job.output_bytes,

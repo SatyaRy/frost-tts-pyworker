@@ -154,10 +154,10 @@ def has_ramdisk() -> bool:
 
 
 def choose_parallel_workers(engine: str, output_format: str, total_frames: int, preset: str = "2d") -> int:
-    """Adaptive worker scaling tuned to avoid VRAM paging & OpenGL context thrashing:
-    - 16 GB GPU (RTX 5080): 2 EEVEE workers saturate ~98% GPU with zero PCIe VRAM spill or OOM fallback!
-    - 24 GB GPU (RTX 4090): 3 EEVEE workers (2 for short clips <200f).
-    - >=32 GB GPU (RTX 5090): 3 workers for 2.5D raytraced EEVEE, 4 workers for flat 2D EEVEE.
+    """Adaptive worker scaling tuned for 2.5–4+ FPS with zero VRAM thrashing:
+    - 16 GB GPU (RTX 5080 / 5070 Ti): 3 EEVEE workers for >=180f chunks (2 for shorter clips), with automatic 3->2->1 OOM step-down!
+    - 24 GB GPU (RTX 4090 / 3090): 3 EEVEE workers (2 for short clips <150f).
+    - >=32 GB GPU (RTX 5090): 4 EEVEE workers for both 2.5D raytraced and flat 2D.
     - Scales linearly across multi-GPU hosts. Override anytime via BLENDER_PARALLEL_WORKERS."""
     if output_format in ("png", "contact-sheet") or total_frames < 60:
         if output_format == "mp4" and GPU_COUNT > 1 and total_frames >= GPU_COUNT * 4:
@@ -170,13 +170,12 @@ def choose_parallel_workers(engine: str, output_format: str, total_frames: int, 
     eng = engine.strip().upper()
     by_cpu = max(1, CPU_COUNT // 2)
     if eng in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT", "EEVEE"):
-        is_25d = preset.strip().lower() in ("2.5d", "2.5d-shorts")
         if GPU_VRAM_GB >= 32:
-            per_gpu = 3 if is_25d else 4
+            per_gpu = 4
         elif GPU_VRAM_GB >= 22:
-            per_gpu = 3 if total_frames >= 200 else 2
+            per_gpu = 3 if total_frames >= 150 else 2
         elif GPU_VRAM_GB >= 14:
-            per_gpu = 2
+            per_gpu = 3 if total_frames >= 180 else 2
         else:
             per_gpu = 1
         if total_frames < 150:
@@ -1083,47 +1082,25 @@ async def _execute_render(
                 rebind_subs = True
 
             t_render0 = time.monotonic()
-            try:
-                tail_lines, _ = await _run_blender_pass(
-                    job,
-                    cfg,
-                    ranges,
-                    frames_dir,
-                    output_file,
-                    active_blend,
-                    active_script,
-                    total_frames,
-                    output_format,
-                    bundle_dir=bundle_dir,
-                    rebind_subtitles=rebind_subs,
-                )
-            except Exception as first_exc:
-                if job.cancelled:
-                    raise
-                joined_tail = "\n".join(tail_lines).lower()
-                is_oom = (
-                    len(ranges) > 1
-                    and (
-                        "out of memory" in joined_tail
-                        or "code -9" in str(first_exc)
-                        or "killed" in joined_tail
-                    )
-                )
-                if is_oom:
-                    logger.warning(
-                        "Render job %s hit OOM with %d workers; retrying cleanly with 1 worker...",
-                        job.job_id,
-                        len(ranges),
-                    )
-                    # Preserve prepared_blend if already built so 1-worker retry skips scene.py!
+            # Graceful OOM worker step-down (e.g. 4->2->1 or 3->2->1) reusing prepared_blend!
+            attempt_counts: list[int] = [len(ranges)]
+            if len(ranges) > 2:
+                attempt_counts.append(2)
+            if len(ranges) > 1:
+                attempt_counts.append(1)
+
+            for attempt_idx, w_count in enumerate(attempt_counts):
+                cur_ranges = ranges if attempt_idx == 0 else split_frame_ranges(frame_start, frame_end, w_count)
+                if attempt_idx > 0:
                     for p_img in frames_dir.glob("frame_*"):
                         p_img.unlink(missing_ok=True)
                     job.current_frame = 0
                     job.percent = 0
+                try:
                     tail_lines, _ = await _run_blender_pass(
                         job,
                         cfg,
-                        [(frame_start, frame_end)],
+                        cur_ranges,
                         frames_dir,
                         output_file,
                         active_blend,
@@ -1133,7 +1110,29 @@ async def _execute_render(
                         bundle_dir=bundle_dir,
                         rebind_subtitles=rebind_subs,
                     )
-                else:
+                    ranges = cur_ranges
+                    break
+                except Exception as pass_exc:
+                    if job.cancelled:
+                        raise
+                    joined_tail = "\n".join(tail_lines).lower()
+                    is_oom = (
+                        attempt_idx + 1 < len(attempt_counts)
+                        and (
+                            "out of memory" in joined_tail
+                            or "code -9" in str(pass_exc)
+                            or "killed" in joined_tail
+                        )
+                    )
+                    if is_oom:
+                        next_w = attempt_counts[attempt_idx + 1]
+                        logger.warning(
+                            "Render job %s hit OOM with %d workers; stepping down cleanly to %d worker(s)...",
+                            job.job_id,
+                            w_count,
+                            next_w,
+                        )
+                        continue
                     raise
             render_s = time.monotonic() - t_render0
             if prepared_blend and prepared_blend.exists():

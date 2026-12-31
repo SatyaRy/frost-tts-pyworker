@@ -30,4 +30,6 @@ All reference WAVs are mastered at **48 kHz mono `pcm_s16le`** with clean Unicod
 - `POST /v1/tts/synthesize-json` — JSON response with base64 WAV (Vast.ai Serverless PyWorker compatible)
 
 ## Bootstrapping on Vast.ai
-[`onstart_ondemand.sh`](./onstart_ondemand.sh) syncs this repo via `git pull --ff-only`, caches `ravuthz/VoxCPM2-khmer` + RCB Mood LoRA onto persistent NVMe storage once, and launches `serve_voxcpm2.py` on port `8000` for ~35–46s fast-resume restarts.
+- **Khmer TTS (port `8000`)**: [`onstart_ondemand.sh`](./onstart_ondemand.sh) syncs this repo via `git pull --ff-only`, caches `ravuthz/VoxCPM2-khmer` + RCB Mood LoRA onto persistent NVMe storage once, and launches `serve_voxcpm2.py` on port `8000` for ~35–46s fast-resume restarts.
+- **Blender 5.3.1 GPU Render (port `8100`)**: [`onstart_blender.sh`](./onstart_blender.sh) + [`Dockerfile.blender`](./Dockerfile.blender) launches `serve_blender.py` on port `8100`.
+- **Unity 6 GPU Compile, Lightmap Bake & 3D Render (port `8200`)**: [`onstart_unity.sh`](./onstart_unity.sh) + [`Dockerfile.unity`](./Dockerfile.unity) installs Unity CLI + Unity 6 Editor onto persistent NVMe (`/workspace/unity_editors`), preserves per-project `Library/` caches under `/workspace/unity_projects/<slug>`, starts headless `Xvfb :99` with NVIDIA Vulkan/GLX + NVENC, and launches [`serve_unity.py`](./serve_unity.py) with [`unity_worker_hook.cs`](./unity_worker_hook.cs) on port `8200`.

@@ -59,6 +59,41 @@ def _scene_has_world_volume(scene: bpy.types.Scene) -> bool:
     return False
 
 
+def _is_material_transparent(mat: bpy.types.Material) -> bool:
+    """Return True iff material actually uses alpha/transmission/glass transparency."""
+    if not mat:
+        return False
+    if getattr(mat, "surface_render_method", "") == "BLENDED":
+        return True
+    if not getattr(mat, "use_nodes", False) or not mat.node_tree:
+        return False
+    for nd in mat.node_tree.nodes:
+        if nd.type in ("BSDF_TRANSPARENT", "BSDF_GLASS", "BSDF_REFRACTION"):
+            return True
+        if nd.type == "BSDF_PRINCIPLED":
+            a = nd.inputs.get("Alpha")
+            if a is not None and (a.is_linked or float(a.default_value) < 0.99):
+                return True
+            tw = nd.inputs.get("Transmission Weight") or nd.inputs.get("Transmission")
+            if tw is not None and (tw.is_linked or float(tw.default_value) > 0.05):
+                return True
+    return False
+
+
+def _optimize_opaque_transparent_shadows() -> int:
+    """Disable `use_transparent_shadow` on solid opaque materials so EEVEE uses fast
+    depth-only shadow maps instead of evaluating full shader graphs (100% lossless)."""
+    changed = 0
+    for mat in bpy.data.materials:
+        if getattr(mat, "use_transparent_shadow", False) and not _is_material_transparent(mat):
+            try:
+                mat.use_transparent_shadow = False
+                changed += 1
+            except Exception:
+                pass
+    return changed
+
+
 def _enable_gpu_compositor(scene: bpy.types.Scene) -> None:
     """Force Blender 5.3.1 Compositor onto the GPU instead of slow CPU readback."""
     try:
@@ -302,6 +337,9 @@ def configure_engine(scene: bpy.types.Scene, engine_req: str, cfg: dict) -> str:
 
         if hasattr(scene.render, "use_persistent_data"):
             scene.render.use_persistent_data = True
+        opt_sh = _optimize_opaque_transparent_shadows()
+        if opt_sh > 0:
+            print(f"FROST_EEVEE_OPAQUE_SHADOWS optimized={opt_sh}", flush=True)
         hw_info = _detect_eevee_gpu_renderer()
         mode_tag = "2.5D-RT" if is_25d else "2D"
         return f"{engine} ({mode_tag}, {hw_info})"
@@ -473,10 +511,17 @@ def main() -> None:
     scene.render.filepath = str(frames_dir / "frame_######")
 
     rendered_count = 0
+    reported_live_gpu = False
 
     def _on_frame_written(_scene, _depsgraph=None):
-        nonlocal rendered_count
+        nonlocal rendered_count, reported_live_gpu
         rendered_count += 1
+        if not reported_live_gpu and "GPU EGL)" in backend_info:
+            reported_live_gpu = True
+            live_hw = _detect_eevee_gpu_renderer()
+            if live_hw and live_hw != "GPU EGL":
+                updated = backend_info.replace("GPU EGL)", f"{live_hw})")
+                print(f"FROST_GPU_BACKEND {updated}", flush=True)
         print(f"FROST_PROGRESS frame={rendered_count} total={total_frames}", flush=True)
 
     bpy.app.handlers.render_write.append(_on_frame_written)

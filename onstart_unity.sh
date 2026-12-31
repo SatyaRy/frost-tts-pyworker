@@ -14,6 +14,7 @@ export PYWORKER_REPO="${PYWORKER_REPO:-https://github.com/SatyaRy/frost-tts-pywo
 export XDG_CONFIG_HOME="${WORKSPACE_DIR}/.unity_config"
 export XDG_DATA_HOME="${WORKSPACE_DIR}/.unity_data"
 export XDG_CACHE_HOME="${WORKSPACE_DIR}/.unity_cache"
+export UNITY_INSECURE_STORAGE=1
 export PATH="${WORKSPACE_DIR}/.local/bin:${HOME}/.local/bin:${PATH}"
 
 export SYS_MARKER="${WORKSPACE_DIR}/.unity_sys_v1"
@@ -101,10 +102,10 @@ if [[ "${UNITY_ACCEPT_EULA:-false}" == "true" ]]; then
   "${UNITY_CLI_BIN}" terms accept "${UNITY_VERSION}" --yes >/dev/null 2>&1 || true
 fi
 
-# 5. Auto-activate Unity license if credentials were provided via env vars
+# 5. Auto-activate Unity license if credentials or persisted OAuth session exist
 if [[ -n "${UNITY_LICENSE_SERIAL:-}" ]]; then
   echo "==> [Frost Unity 6] Activating serial license..."
-  "${UNITY_CLI_BIN}" license activate --non-interactive >/dev/null 2>&1 || true
+  "${UNITY_CLI_BIN}" license activate --serial "${UNITY_LICENSE_SERIAL}" --non-interactive >/dev/null 2>&1 || true
 elif [[ -n "${UNITY_LICENSE_ULF_BASE64:-}" ]]; then
   echo "==> [Frost Unity 6] Activating offline .ulf license..."
   printf '%s' "${UNITY_LICENSE_ULF_BASE64}" | base64 -d > "${WORKSPACE_DIR}/Unity_lic.ulf"
@@ -112,6 +113,12 @@ elif [[ -n "${UNITY_LICENSE_ULF_BASE64:-}" ]]; then
 elif [[ "${UNITY_LICENSE_FLOATING:-false}" == "true" ]]; then
   echo "==> [Frost Unity 6] Activating floating license..."
   "${UNITY_CLI_BIN}" license activate --floating --non-interactive >/dev/null 2>&1 || true
+elif [[ "${UNITY_ACCEPT_EULA:-false}" == "true" ]]; then
+  # If a persisted Personal OAuth sign-in exists on NVMe, ensure Personal license is active
+  if "${UNITY_CLI_BIN}" auth status --non-interactive >/dev/null 2>&1; then
+    echo "==> [Frost Unity 6] Persisted Unity sign-in detected — ensuring Unity Personal license..."
+    "${UNITY_CLI_BIN}" license activate --personal --accept-eula --non-interactive >/dev/null 2>&1 || true
+  fi
 fi
 
 # 6. Sync lightweight worker scripts (<1s on fast-resume)

@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Query, Request
@@ -425,6 +425,27 @@ class LicenseActivatePayload(BaseModel):
     serial: str | None = None
     ulf_base64: str | None = None
     floating: bool | None = None
+    personal: bool | None = None
+    accept_eula: bool = False
+
+
+class OAuthCompletePayload(BaseModel):
+    callback_url: str
+    accept_eula: bool = True
+    activate_personal: bool = True
+
+
+@dataclass
+class OAuthLoginSession:
+    session_id: str
+    process: asyncio.subprocess.Process
+    auth_url: str
+    callback_port: int | None
+    started_at: float
+
+
+OAUTH_SESSION: OAuthLoginSession | None = None
+OAUTH_URL_RE = re.compile(r"(?:auth_url=)?(https://[^\s\"'<>]+)")
 
 
 @dataclass
@@ -1282,6 +1303,207 @@ def request_offline_license(
     }
 
 
+@app.post("/v1/unity/license/oauth/start")
+async def start_oauth_license_login(
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    global OAUTH_SESSION
+    require_auth(authorization)
+
+    if OAUTH_SESSION and OAUTH_SESSION.process.returncode is None:
+        try:
+            OAUTH_SESSION.process.terminate()
+        except ProcessLookupError:
+            pass
+    OAUTH_SESSION = None
+
+    env = os.environ.copy()
+    env["UNITY_INSECURE_STORAGE"] = "1"
+    env["BROWSER"] = "true"
+    env.setdefault("XDG_CONFIG_HOME", str(WORKSPACE_DIR / ".unity_config"))
+    env.setdefault("XDG_DATA_HOME", str(WORKSPACE_DIR / ".unity_data"))
+    env.setdefault("XDG_CACHE_HOME", str(WORKSPACE_DIR / ".unity_cache"))
+
+    proc = await asyncio.create_subprocess_exec(
+        UNITY_CLI_BIN,
+        "auth",
+        "login",
+        "--insecure-storage",
+        "--format",
+        "json",
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    auth_url: str | None = None
+    captured_lines: list[str] = []
+
+    async def read_stream(stream: asyncio.StreamReader | None) -> None:
+        nonlocal auth_url
+        if stream is None:
+            return
+        while True:
+            line_bytes = await stream.readline()
+            if not line_bytes:
+                break
+            line = line_bytes.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            captured_lines.append(line)
+            m = OAUTH_URL_RE.search(line)
+            if m and ("unity" in m.group(1).lower() or "oauth" in m.group(1).lower() or "authorize" in m.group(1).lower()):
+                auth_url = m.group(1).rstrip(".,;)")
+                return
+
+    tasks = [
+        asyncio.create_task(read_stream(proc.stderr)),
+        asyncio.create_task(read_stream(proc.stdout)),
+    ]
+    try:
+        deadline = time.time() + 25.0
+        while auth_url is None and time.time() < deadline:
+            if proc.returncode is not None:
+                break
+            await asyncio.sleep(0.15)
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+
+    if not auth_url:
+        if proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+        detail = " | ".join(captured_lines[-6:]) if captured_lines else "Unity CLI did not emit an OAuth URL"
+        raise HTTPException(status_code=502, detail=f"Failed to start Unity browser OAuth: {detail[:400]}")
+
+    callback_port: int | None = None
+    try:
+        qs = parse_qs(urlsplit(auth_url).query)
+        redir = (qs.get("redirect_uri") or [None])[0]
+        if redir:
+            callback_port = urlsplit(redir).port
+    except Exception:
+        callback_port = None
+
+    session_id = uuid.uuid4().hex[:12]
+    OAUTH_SESSION = OAuthLoginSession(
+        session_id=session_id,
+        process=proc,
+        auth_url=auth_url,
+        callback_port=callback_port,
+        started_at=time.time(),
+    )
+    return {
+        "session_id": session_id,
+        "auth_url": auth_url,
+        "callback_port": callback_port,
+        "instructions": (
+            "Open auth_url in your browser and sign in with your Unity ID. "
+            "After signing in, the browser redirects to http://127.0.0.1:<port>/... "
+            "(it will show connection refused locally — that is expected). "
+            "Copy that full redirect URL from your browser address bar and POST it to "
+            "/unity/provider/license/oauth/complete as { callbackUrl }."
+        ),
+    }
+
+
+@app.post("/v1/unity/license/oauth/complete")
+async def complete_oauth_license_login(
+    payload: OAuthCompletePayload,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    global OAUTH_SESSION
+    require_auth(authorization)
+
+    sess = OAUTH_SESSION
+    if sess is None or sess.process.returncode is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="No active Unity OAuth login session. Call /v1/unity/license/oauth/start first.",
+        )
+
+    parsed = urlsplit(payload.callback_url.strip())
+    if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost"):
+        raise HTTPException(
+            status_code=400,
+            detail="callback_url must be a local Unity redirect URL (http://127.0.0.1:<port>/...)",
+        )
+    if sess.callback_port is not None and parsed.port != sess.callback_port:
+        raise HTTPException(
+            status_code=400,
+            detail=f"callback_url port ({parsed.port}) does not match active OAuth session port ({sess.callback_port})",
+        )
+    port = parsed.port or sess.callback_port
+    if not port:
+        raise HTTPException(status_code=400, detail="callback_url is missing a port")
+
+    local_target = urlunsplit(("http", f"127.0.0.1:{port}", parsed.path or "/", parsed.query, ""))
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            await client.get(local_target)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to deliver OAuth callback to local Unity CLI listener: {exc}",
+        )
+
+    try:
+        out_b, err_b = await asyncio.wait_for(sess.process.communicate(), timeout=40.0)
+    except asyncio.TimeoutError:
+        try:
+            sess.process.terminate()
+        except ProcessLookupError:
+            pass
+        OAUTH_SESSION = None
+        raise HTTPException(status_code=504, detail="Timed out waiting for Unity CLI OAuth sign-in to finish")
+
+    rc = sess.process.returncode
+    OAUTH_SESSION = None
+    if rc != 0:
+        msg = (err_b or out_b).decode("utf-8", errors="replace").strip()[-400:]
+        raise HTTPException(status_code=502, detail=f"Unity OAuth sign-in failed (exit {rc}): {msg}")
+
+    if payload.activate_personal:
+        if not payload.accept_eula:
+            raise HTTPException(
+                status_code=400,
+                detail="accept_eula=true is required to activate Unity Personal license",
+            )
+        env = os.environ.copy()
+        env["UNITY_INSECURE_STORAGE"] = "1"
+        env.setdefault("XDG_CONFIG_HOME", str(WORKSPACE_DIR / ".unity_config"))
+        env.setdefault("XDG_DATA_HOME", str(WORKSPACE_DIR / ".unity_data"))
+        env.setdefault("XDG_CACHE_HOME", str(WORKSPACE_DIR / ".unity_cache"))
+        act = await asyncio.to_thread(
+            subprocess.run,
+            [
+                UNITY_CLI_BIN,
+                "license",
+                "activate",
+                "--personal",
+                "--accept-eula",
+                "--non-interactive",
+                "--format",
+                "json",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if act.returncode != 0:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Signed in, but Unity Personal activation failed: {(act.stderr or act.stdout)[-400:]}",
+            )
+
+    return await asyncio.to_thread(check_license_status_sync)
+
+
 @app.post("/v1/unity/license/activate")
 def activate_license(
     payload: LicenseActivatePayload,
@@ -1289,17 +1511,22 @@ def activate_license(
 ) -> dict[str, Any]:
     require_auth(authorization)
     env = os.environ.copy()
+    env["UNITY_INSECURE_STORAGE"] = "1"
     if payload.serial:
         env["UNITY_LICENSE_SERIAL"] = payload.serial
-        cmd = [UNITY_CLI_BIN, "license", "activate", "--non-interactive", "--format", "json"]
+        cmd = [UNITY_CLI_BIN, "license", "activate", "--serial", payload.serial, "--non-interactive", "--format", "json"]
     elif payload.ulf_base64:
         ulf_path = WORKSPACE_DIR / "Unity_lic.ulf"
         ulf_path.write_bytes(base64.b64decode(payload.ulf_base64))
         cmd = [UNITY_CLI_BIN, "license", "activate", "--file", str(ulf_path), "--non-interactive", "--format", "json"]
     elif payload.floating:
         cmd = [UNITY_CLI_BIN, "license", "activate", "--floating", "--non-interactive", "--format", "json"]
+    elif payload.personal:
+        if not payload.accept_eula:
+            raise HTTPException(status_code=400, detail="accept_eula=true is required for personal activation")
+        cmd = [UNITY_CLI_BIN, "license", "activate", "--personal", "--accept-eula", "--non-interactive", "--format", "json"]
     else:
-        raise HTTPException(status_code=400, detail="Provide serial, ulf_base64, or floating=true")
+        raise HTTPException(status_code=400, detail="Provide serial, ulf_base64, floating=true, or personal=true")
 
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
     if proc.returncode != 0:

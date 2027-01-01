@@ -556,9 +556,42 @@ async def execute_job(job: JobState, req: GodotJobRequest, uploaded_zip: Path | 
             job.content_type = "application/zip"
 
         elif req.job_type == "export":
+            # Ensure official Godot export templates exist (lazy download onto persistent NVMe cache once)
+            ver_tag = os.getenv("GODOT_VERSION", "4.8-stable")
+            tpl_dir_name = ver_tag.replace("-", ".")
+            tpl_root = Path.home() / ".local/share/godot/export_templates" / tpl_dir_name
+            nvme_tpl = Path("/workspace/.godot_export_templates") / tpl_dir_name
+            if not tpl_root.is_dir() or not any(tpl_root.iterdir()):
+                if nvme_tpl.is_dir() and any(nvme_tpl.iterdir()):
+                    tpl_root.parent.mkdir(parents=True, exist_ok=True)
+                    if not tpl_root.exists():
+                        tpl_root.symlink_to(nvme_tpl)
+                else:
+                    nvme_tpl.mkdir(parents=True, exist_ok=True)
+                    tpz_path = Path("/tmp/godot_export_templates.tpz")
+                    unpack_dir = Path("/tmp/godot_templates_unpack")
+                    tpl_url = f"https://github.com/godotengine/godot/releases/download/{ver_tag}/Godot_v{ver_tag}_export_templates.tpz"
+                    append_log(job, f"Downloading official Godot {ver_tag} export templates to NVMe cache...")
+                    rc_dl = await run_subprocess(job, ["curl", "-fsSL", tpl_url, "-o", str(tpz_path)], timeout_sec=300)
+                    if rc_dl != 0:
+                        raise RuntimeError(f"Failed downloading Godot export templates ({rc_dl})")
+                    shutil.rmtree(unpack_dir, ignore_errors=True)
+                    with zipfile.ZipFile(tpz_path, "r") as zf:
+                        zf.extractall(unpack_dir)
+                    src_tpl = unpack_dir / "templates"
+                    for item in src_tpl.iterdir():
+                        shutil.move(str(item), str(nvme_tpl / item.name))
+                    tpz_path.unlink(missing_ok=True)
+                    shutil.rmtree(unpack_dir, ignore_errors=True)
+                    tpl_root.parent.mkdir(parents=True, exist_ok=True)
+                    if tpl_root.exists() or tpl_root.is_symlink():
+                        shutil.rmtree(tpl_root, ignore_errors=True)
+                    tpl_root.symlink_to(nvme_tpl)
+
             export_dir = job.work_dir / "export_build"
             export_dir.mkdir(parents=True, exist_ok=True)
-            ext = ".exe" if "win" in req.export_preset.lower() else (".zip" if "mac" in req.export_preset.lower() else ".x86_64")
+            is_macos = "mac" in req.export_preset.lower()
+            ext = ".exe" if "win" in req.export_preset.lower() else (".zip" if is_macos else ".x86_64")
             target_bin = export_dir / f"FrostFarm{ext}"
             cmd = [
                 GODOT_BIN,
@@ -570,13 +603,16 @@ async def execute_job(job: JobState, req: GodotJobRequest, uploaded_zip: Path | 
                 str(target_bin),
             ]
             rc = await run_subprocess(job, cmd, env=build_gpu_env(), timeout_sec=900)
-            if rc != 0:
+            if rc != 0 or not target_bin.is_file():
                 raise RuntimeError(f"Godot export '{req.export_preset}' failed (exit code {rc})")
             out_zip = out_dir / f"godot_export_{job.job_id}.zip"
-            with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                for p in export_dir.rglob("*"):
-                    if p.is_file():
-                        zf.write(p, p.relative_to(export_dir))
+            if is_macos and target_bin.suffix == ".zip":
+                shutil.copy2(target_bin, out_zip)
+            else:
+                with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    for p in export_dir.rglob("*"):
+                        if p.is_file():
+                            zf.write(p, p.relative_to(export_dir))
             job.output_path = out_zip
             job.content_type = "application/zip"
 

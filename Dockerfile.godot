@@ -1,0 +1,52 @@
+FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
+
+LABEL org.opencontainers.image.source="https://github.com/SatyaRy/frost-tts-pyworker" \
+      org.opencontainers.image.description="Prebuilt Godot 4.8-stable Vulkan Forward+ GPU render, LightmapGI bake, and cross-platform export worker for Frost Studio on Vast.ai"
+
+ARG GODOT_VERSION=4.8-stable
+ARG GODOT_TEMPLATE_DIR=4.8.stable
+ENV DEBIAN_FRONTEND=noninteractive \
+    GODOT_VERSION=${GODOT_VERSION} \
+    GODOT_BIN=/opt/godot/godot \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=all \
+    HOST=0.0.0.0 \
+    PORT=8200
+
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends \
+      ca-certificates curl git unzip xz-utils ffmpeg xvfb xauth \
+      python3 python3-pip \
+      libvulkan1 vulkan-tools mesa-vulkan-drivers \
+      libx11-6 libxcursor1 libxinerama1 libxrandr2 libxi6 libxext6 \
+      libxfixes3 libxrender1 libxkbcommon0 libsm6 libfontconfig1 \
+      libgl1 libgl1-mesa-dri libegl1 libdbus-1-3 \
+    && (apt-get install -y -qq --no-install-recommends libasound2t64 || apt-get install -y -qq --no-install-recommends libasound2 || true) \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install official Godot 4.8-stable Linux x86_64 binary
+RUN mkdir -p /opt/godot \
+    && curl -fsSL "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip" -o /tmp/godot.zip \
+    && unzip -q /tmp/godot.zip -d /opt/godot \
+    && mv /opt/godot/Godot_v*_linux.x86_64 /opt/godot/godot \
+    && chmod +x /opt/godot/godot \
+    && rm -f /tmp/godot.zip \
+    && /opt/godot/godot --version
+
+# Install official Godot export templates (Windows / macOS / Linux)
+RUN mkdir -p "/root/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}" \
+    && curl -fsSL "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_export_templates.tpz" -o /tmp/templates.tpz \
+    && unzip -q /tmp/templates.tpz -d /tmp/templates_unpack \
+    && mv /tmp/templates_unpack/templates/* "/root/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}/" \
+    && rm -rf /tmp/templates.tpz /tmp/templates_unpack
+
+RUN pip3 install --no-cache-dir --break-system-packages \
+      fastapi "uvicorn[standard]" httpx pydantic
+
+WORKDIR /opt/frost-tts-pyworker
+COPY serve_godot.py godot_render_hook.gd onstart_godot.sh /opt/frost-tts-pyworker/
+RUN chmod +x /opt/frost-tts-pyworker/onstart_godot.sh \
+    && touch /.frost_godot_image_ready
+
+EXPOSE 8200
+CMD ["python3", "/opt/frost-tts-pyworker/serve_godot.py"]

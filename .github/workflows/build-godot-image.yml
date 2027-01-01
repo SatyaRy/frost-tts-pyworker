@@ -1,14 +1,14 @@
-name: Build Unity 6 GPU Worker Image
+name: Build Godot 4.8 GPU Worker Image
 
 on:
   push:
     branches: [main]
     paths:
-      - Dockerfile.unity
-      - serve_unity.py
-      - unity_worker_hook.cs
-      - onstart_unity.sh
-      - .github/workflows/build-unity-image.yml
+      - Dockerfile.godot
+      - serve_godot.py
+      - godot_render_hook.gd
+      - onstart_godot.sh
+      - .github/workflows/build-godot-image.yml
   workflow_dispatch:
 
 permissions:
@@ -32,15 +32,15 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build and push frost-unity-worker image
+      - name: Build and push frost-godot-worker image
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: ./Dockerfile.unity
+          file: ./Dockerfile.godot
           platforms: linux/amd64
           push: true
           tags: |
-            ghcr.io/satyary/frost-unity-worker:6000.0-cuda12.8
-            ghcr.io/satyary/frost-unity-worker:latest
+            ghcr.io/satyary/frost-godot-worker:4.8-cuda12.8
+            ghcr.io/satyary/frost-godot-worker:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max

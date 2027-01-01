@@ -191,11 +191,11 @@ func _run_lightmap_bake() -> void:
 		quit(0)
 		return
 	var baked_count := 0
-	for lm in lightmaps:
-		var bake_file := _out_dir.path_join("%s.lmbake" % lm.name)
-		var res := lm.bake(_scene_instance, bake_file)
+	for lm: LightmapGI in lightmaps:
+		var bake_file: String = _out_dir.path_join("%s.lmbake" % lm.name)
+		var res: int = int(lm.call("bake", _scene_instance, bake_file))
 		print("FROST_GODOT_BAKE_NODE name=%s result=%d file=%s" % [lm.name, res, bake_file])
-		if res == LightmapGI.BAKE_ERROR_OK:
+		if res == 0:
 			baked_count += 1
 	print("FROST_GODOT_BAKE " + JSON.stringify({"baked": baked_count, "total": lightmaps.size()}))
 	quit(0)
